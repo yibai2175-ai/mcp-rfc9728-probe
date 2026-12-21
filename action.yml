@@ -1,0 +1,138 @@
+name: 'MCP RFC 9728 Probe'
+description: 'Probe a Streamable HTTP MCP endpoint for RFC 9728 Protected Resource Metadata, OAuth 2.1 PKCE S256, CORS, and JSON-RPC compliance.'
+author: 'Yibai Studio / ActionBridge Labs'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  url:
+    description: 'Target canonical MCP endpoint URL (e.g. https://mcp.example.com/mcp)'
+    required: true
+  token:
+    description: 'Optional OAuth 2.1 Bearer token for authenticated initialize, tools/list, and -32600 checks'
+    required: false
+    default: ''
+  public-mcp:
+    description: 'Set to "true" for intentionally public MCP endpoints (skips OAuth 2.1 / RFC 9728 checks)'
+    required: false
+    default: 'false'
+  allow-http-localhost:
+    description: 'Set to "true" to permit http:// scheme for loopback hosts (localhost, 127.0.0.1, ::1)'
+    required: false
+    default: 'false'
+  timeout-ms:
+    description: 'Per-request timeout in milliseconds'
+    required: false
+    default: '10000'
+  fail-on-error:
+    description: 'Fail the workflow step when one or more applicable compliance checks fail'
+    required: false
+    default: 'true'
+  node-version:
+    description: 'Node.js version to run the zero-dependency probe with'
+    required: false
+    default: '22'
+
+outputs:
+  all-passed:
+    description: '"true" when all applicable compliance checks passed, otherwise "false"'
+    value: ${{ steps.probe.outputs.all-passed }}
+  score:
+    description: 'Score formatted as "<passed>/<applicable>" (e.g. "10/10")'
+    value: ${{ steps.probe.outputs.score }}
+  passed:
+    description: 'Number of passing checks'
+    value: ${{ steps.probe.outputs.passed }}
+  failed:
+    description: 'Number of failing checks'
+    value: ${{ steps.probe.outputs.failed }}
+  skipped:
+    description: 'Number of skipped checks'
+    value: ${{ steps.probe.outputs.skipped }}
+  applicable:
+    description: 'Number of applicable (non-skipped) checks'
+    value: ${{ steps.probe.outputs.applicable }}
+  total:
+    description: 'Total number of checks (10)'
+    value: ${{ steps.probe.outputs.total }}
+  json-path:
+    description: 'Path to the saved structured JSON probe report'
+    value: ${{ steps.probe.outputs.json-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Run MCP RFC 9728 Compliance Probe
+      id: probe
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        PROBE_URL: ${{ inputs.url }}
+        MCP_PROBE_TOKEN: ${{ inputs.token }}
+        PROBE_PUBLIC_MCP: ${{ inputs.public-mcp }}
+        PROBE_ALLOW_HTTP_LOCALHOST: ${{ inputs.allow-http-localhost }}
+        PROBE_TIMEOUT_MS: ${{ inputs.timeout-ms }}
+        PROBE_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+      run: |
+        set -euo pipefail
+
+        JSON_PATH="${RUNNER_TEMP:-/tmp}/mcp-rfc9728-probe.json"
+        ARGS=("--json" "--timeout" "$PROBE_TIMEOUT_MS")
+
+        if [ "$PROBE_PUBLIC_MCP" = "true" ]; then
+          ARGS+=("--public-mcp")
+        fi
+        if [ "$PROBE_ALLOW_HTTP_LOCALHOST" = "true" ]; then
+          ARGS+=("--allow-http-localhost")
+        fi
+
+        set +e
+        node "${ACTION_PATH}/bin/mcp-rfc9728-probe.mjs" "$PROBE_URL" "${ARGS[@]}" > "$JSON_PATH"
+        EXIT_CODE=$?
+        set -e
+
+        node --input-type=module -e '
+          import fs from "node:fs";
+          import path from "node:path";
+          import { pathToFileURL } from "node:url";
+
+          const jsonPath = process.argv[1];
+          const actionPath = process.env.ACTION_PATH;
+          const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+          const outputPath = process.env.GITHUB_OUTPUT;
+
+          const report = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
+          const probeMod = await import(pathToFileURL(path.join(actionPath, "lib", "probe.mjs")).href);
+          const md = probeMod.formatMarkdownReport(report);
+
+          if (summaryPath) {
+            fs.appendFileSync(summaryPath, md + "\n");
+          } else {
+            process.stdout.write(md + "\n");
+          }
+
+          if (outputPath) {
+            const s = report.summary;
+            const lines = [
+              `all-passed=${s.allPassed}`,
+              `score=${s.score}`,
+              `passed=${s.passed}`,
+              `failed=${s.failed}`,
+              `skipped=${s.skipped}`,
+              `applicable=${s.applicable}`,
+              `total=${s.total}`,
+              `json-path=${jsonPath}`,
+            ];
+            fs.appendFileSync(outputPath, lines.join("\n") + "\n");
+          }
+        ' "$JSON_PATH"
+
+        if [ "$PROBE_FAIL_ON_ERROR" = "true" ] && [ "$EXIT_CODE" -ne 0 ]; then
+          exit "$EXIT_CODE"
+        fi

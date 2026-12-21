@@ -1,0 +1,53 @@
+{
+  "name": "mcp-rfc9728-probe",
+  "version": "1.0.0",
+  "description": "Zero-dependency Node 22 CLI & GitHub Action probing remote MCP servers for RFC 9728 Protected Resource Metadata, 401 WWW-Authenticate, PKCE S256 & Streamable HTTP compliance.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Yibai Studio / ActionBridge Labs <yibai2175@gmail.com>",
+  "homepage": "https://github.com/yibai2175-ai/mcp-rfc9728-probe#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yibai2175-ai/mcp-rfc9728-probe.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yibai2175-ai/mcp-rfc9728-probe/issues"
+  },
+  "bin": {
+    "mcp-rfc9728-probe": "./bin/mcp-rfc9728-probe.mjs"
+  },
+  "exports": {
+    ".": "./lib/probe.mjs"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "test/",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node test/selftest.mjs",
+    "self-test": "node bin/mcp-rfc9728-probe.mjs --self-test",
+    "check": "node --check lib/probe.mjs && node --check bin/mcp-rfc9728-probe.mjs && node --check test/selftest.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "rfc9728",
+    "oauth2",
+    "oauth2.1",
+    "pkce",
+    "model-context-protocol",
+    "streamable-http",
+    "claude",
+    "chatgpt",
+    "cursor",
+    "security",
+    "cli",
+    "github-action"
+  ]
+}

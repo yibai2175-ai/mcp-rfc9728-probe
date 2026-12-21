@@ -1,0 +1,538 @@
+/**
+ * Self-test suite for mcp-rfc9728-probe (Node 22 built-ins only).
+ *
+ * Tests:
+ *  (a) Fully compliant OAuth 2.1 RFC 9728 server -> 10/10 PASS (exit 0)
+ *  (b) Misconfigured static-key server -> FAIL (exit 1) with remediation hints
+ *  (c) Public SSE MCP server (--public-mcp) -> 7/7 applicable PASS (exit 0)
+ *  (d) OAuth server without --token -> 7/7 applicable PASS, 3 skipped (exit 0)
+ *  (e) CLI --json, --markdown, and missing --allow-http-localhost guards
+ *  (f) Token redaction check (secret never appears in text, JSON, or Markdown)
+ *  (g) action.yml composite step smoke test (GITHUB_STEP_SUMMARY & GITHUB_OUTPUT)
+ *
+ * MIT License — Yibai Studio / ActionBridge Labs
+ */
+
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(HERE, '..');
+const BIN_PATH = path.join(REPO_ROOT, 'bin', 'mcp-rfc9728-probe.mjs');
+const ACTION_YML_PATH = path.join(REPO_ROOT, 'action.yml');
+const SECRET_TOKEN = 'test-secret-bearer-token-9f8e7d6c';
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function listen(server) {
+  return new Promise((resolve, reject) => {
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        reject(new Error('Failed to bind ephemeral port'));
+        return;
+      }
+      resolve(addr.port);
+    });
+  });
+}
+
+function close(server) {
+  server.closeAllConnections?.();
+  return new Promise((resolve) => server.close(() => resolve()));
+}
+
+function runCmd(command, args, env = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+function runCli(args, env = {}) {
+  return runCmd(process.execPath, [BIN_PATH, ...args], env);
+}
+
+/**
+ * (a) Fully compliant OAuth 2.1 + RFC 9728 Streamable HTTP MCP server.
+ */
+function createCompliantServer() {
+  let baseUrl = '';
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', baseUrl);
+    const pathname = url.pathname;
+    const method = req.method || 'GET';
+
+    // RFC 9728 Protected Resource Metadata (path-inserted)
+    if (method === 'GET' && pathname === '/.well-known/oauth-protected-resource/mcp') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          resource: `${baseUrl}/mcp`,
+          authorization_servers: [baseUrl],
+          bearer_methods_supported: ['header'],
+          scopes_supported: ['mcp:read', 'mcp:write'],
+        }),
+      );
+      return;
+    }
+
+    // RFC 8414 Authorization Server Metadata
+    if (method === 'GET' && pathname === '/.well-known/oauth-authorization-server') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          issuer: baseUrl,
+          authorization_endpoint: `${baseUrl}/oauth/authorize`,
+          token_endpoint: `${baseUrl}/oauth/token`,
+          code_challenge_methods_supported: ['S256'],
+          response_types_supported: ['code'],
+          grant_types_supported: ['authorization_code'],
+        }),
+      );
+      return;
+    }
+
+    // Trailing-slash /mcp/ -> safe 308 permanent redirect to canonical /mcp
+    if (pathname === '/mcp/') {
+      res.writeHead(308, { location: `${baseUrl}/mcp` });
+      res.end();
+      return;
+    }
+
+    // CORS preflight on /mcp
+    if (method === 'OPTIONS' && pathname === '/mcp') {
+      res.writeHead(204, {
+        'access-control-allow-origin': req.headers.origin || '*',
+        'access-control-allow-methods': 'POST, GET, DELETE, OPTIONS',
+        'access-control-allow-headers': 'Authorization, Content-Type, Mcp-Protocol-Version, Mcp-Session-Id',
+        'access-control-expose-headers': 'Mcp-Session-Id',
+      });
+      res.end();
+      return;
+    }
+
+    // Streamable HTTP POST /mcp
+    if (method === 'POST' && pathname === '/mcp') {
+      const auth = req.headers.authorization || '';
+      if (auth !== `Bearer ${SECRET_TOKEN}`) {
+        res.writeHead(401, {
+          'content-type': 'application/json',
+          'www-authenticate': `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource/mcp"`,
+          'access-control-allow-origin': '*',
+          'access-control-expose-headers': 'Mcp-Session-Id',
+        });
+        res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
+
+      const raw = await readBody(req);
+      let body;
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        res.writeHead(400, {
+          'content-type': 'application/json',
+          'access-control-expose-headers': 'Mcp-Session-Id',
+        });
+        res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' }, id: null }));
+        return;
+      }
+
+      if (!body || typeof body !== 'object' || body.jsonrpc !== '2.0' || typeof body.method !== 'string') {
+        res.writeHead(400, {
+          'content-type': 'application/json',
+          'access-control-expose-headers': 'Mcp-Session-Id',
+        });
+        res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32600, message: 'Invalid Request' }, id: null }));
+        return;
+      }
+
+      if (body.method === 'notifications/initialized') {
+        res.writeHead(202, { 'access-control-expose-headers': 'Mcp-Session-Id' });
+        res.end();
+        return;
+      }
+
+      if (body.method === 'initialize') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'mcp-session-id': 'sess-compliant-001',
+          'access-control-allow-origin': '*',
+          'access-control-expose-headers': 'Mcp-Session-Id',
+        });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              protocolVersion: '2025-03-26',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'mock-compliant-mcp', version: '1.0.0' },
+            },
+          }),
+        );
+        return;
+      }
+
+      if (body.method === 'tools/list') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'mcp-session-id': 'sess-compliant-001',
+          'access-control-allow-origin': '*',
+          'access-control-expose-headers': 'Mcp-Session-Id',
+        });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: 'get_status',
+                  description: 'Read server health status',
+                  inputSchema: { type: 'object', properties: {} },
+                  annotations: { readOnlyHint: true, destructiveHint: false },
+                },
+                {
+                  name: 'delete_item',
+                  description: 'Delete an item by ID',
+                  inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+                  annotations: { readOnlyHint: false, destructiveHint: true },
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32601, message: 'Method not found' }, id: body.id ?? null }));
+      return;
+    }
+
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.end('Not found');
+  });
+
+  return {
+    server,
+    setBaseUrl: (url) => {
+      baseUrl = url;
+    },
+  };
+}
+
+/**
+ * (b) Misconfigured static-API-key MCP server (fails RFC 9728, PKCE, CORS, annotations, -32600, trailing slash).
+ */
+function createStaticKeyServer() {
+  return http.createServer(async (req, res) => {
+    const pathname = (req.url || '/').split('?')[0];
+    if (req.method === 'OPTIONS') {
+      res.writeHead(405);
+      res.end('Method Not Allowed');
+      return;
+    }
+
+    if (pathname === '/mcp/') {
+      // Duplicate 200 on trailing slash
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (pathname === '/mcp' && req.method === 'POST') {
+      const apiKey = req.headers['x-api-key'];
+      if (apiKey !== 'static-legacy-key') {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'missing X-API-Key' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.end('Not found');
+  });
+}
+
+/**
+ * (c) Public SSE Streamable HTTP MCP server (no OAuth required, responds via text/event-stream).
+ */
+function createPublicSseServer() {
+  return http.createServer(async (req, res) => {
+    const pathname = (req.url || '/').split('?')[0];
+    if (pathname === '/mcp/') {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    if (req.method === 'OPTIONS' && pathname === '/mcp') {
+      res.writeHead(204, {
+        'access-control-allow-origin': '*',
+        'access-control-allow-methods': 'POST, OPTIONS',
+        'access-control-allow-headers': 'Content-Type, Mcp-Protocol-Version, Mcp-Session-Id',
+        'access-control-expose-headers': 'Mcp-Session-Id',
+      });
+      res.end();
+      return;
+    }
+    if (req.method === 'POST' && pathname === '/mcp') {
+      const body = JSON.parse(await readBody(req));
+      if (!body || body.jsonrpc !== '2.0' || typeof body.method !== 'string') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32600, message: 'Invalid Request' }, id: null }));
+        return;
+      }
+      if (body.method === 'notifications/initialized') {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (body.method === 'initialize') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'mcp-session-id': 'sess-sse-public',
+          'access-control-allow-origin': '*',
+          'access-control-expose-headers': 'Mcp-Session-Id',
+        });
+        const msg = {
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            protocolVersion: '2025-03-26',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'mock-public-sse', version: '1.0.0' },
+          },
+        };
+        res.end(`event: message\ndata: ${JSON.stringify(msg)}\n\n`);
+        return;
+      }
+      if (body.method === 'tools/list') {
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'access-control-allow-origin': '*',
+          'access-control-expose-headers': 'Mcp-Session-Id',
+        });
+        const msg = {
+          jsonrpc: '2.0',
+          id: body.id,
+          result: {
+            tools: [
+              {
+                name: 'echo',
+                description: 'Echoes input text',
+                inputSchema: { type: 'object', properties: { text: { type: 'string' } } },
+                annotations: { readOnlyHint: true, destructiveHint: false },
+              },
+            ],
+          },
+        };
+        res.end(`data: ${JSON.stringify(msg)}\n\n`);
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end();
+  });
+}
+
+/**
+ * Extract the bash `run: |` script block from action.yml for direct smoke execution.
+ */
+function extractActionRunScript(yamlText) {
+  const marker = '      run: |\n';
+  const start = yamlText.indexOf(marker);
+  assert.ok(start !== -1, 'action.yml must contain a composite bash run block');
+  const lines = yamlText.slice(start + marker.length).split('\n');
+  const scriptLines = [];
+  for (const line of lines) {
+    if (line.startsWith('        ')) {
+      scriptLines.push(line.slice(8));
+    } else if (line.trim() === '') {
+      scriptLines.push('');
+    } else {
+      break;
+    }
+  }
+  return scriptLines.join('\n');
+}
+
+async function runTests() {
+  const compliant = createCompliantServer();
+  const staticKeyServer = createStaticKeyServer();
+  const publicSseServer = createPublicSseServer();
+
+  const [compliantPort, staticPort, publicPort] = await Promise.all([
+    listen(compliant.server),
+    listen(staticKeyServer),
+    listen(publicSseServer),
+  ]);
+
+  const compliantBase = `http://127.0.0.1:${compliantPort}`;
+  compliant.setBaseUrl(compliantBase);
+  const compliantUrl = `${compliantBase}/mcp`;
+  const staticUrl = `http://127.0.0.1:${staticPort}/mcp`;
+  const publicUrl = `http://127.0.0.1:${publicPort}/mcp`;
+
+  try {
+    // (a) Fully compliant server with --token -> 10/10 PASS, exit 0
+    const resA = await runCli([compliantUrl, '--allow-http-localhost', '--token', SECRET_TOKEN]);
+    assert.equal(resA.status, 0, `Expected exit 0 for compliant server, got ${resA.status}:\n${resA.stdout}\n${resA.stderr}`);
+    assert.ok(resA.stdout.includes('10/10 applicable checks passed'), `Expected 10/10 pass:\n${resA.stdout}`);
+    assert.ok(!resA.stdout.includes(SECRET_TOKEN), 'Bearer token leaked in text report');
+    console.log('PASS (a): Compliant OAuth 2.1 RFC 9728 server -> 10/10 PASS (exit 0)');
+
+    // --json output check + token redaction
+    const resJson = await runCli([compliantUrl, '--allow-http-localhost', '--json'], { MCP_PROBE_TOKEN: SECRET_TOKEN });
+    assert.equal(resJson.status, 0);
+    assert.ok(!resJson.stdout.includes(SECRET_TOKEN), 'Bearer token leaked in JSON report');
+    const parsedJson = JSON.parse(resJson.stdout);
+    assert.equal(parsedJson.summary.score, '10/10');
+    assert.equal(parsedJson.summary.passed, 10);
+    assert.equal(parsedJson.summary.failed, 0);
+    assert.equal(parsedJson.summary.skipped, 0);
+    assert.equal(parsedJson.summary.allPassed, true);
+    assert.equal(parsedJson.checks.length, 10);
+    console.log('PASS (b): --json output valid & token redacted via MCP_PROBE_TOKEN');
+
+    // --markdown output check
+    const resMd = await runCli([compliantUrl, '--allow-http-localhost', '--token', SECRET_TOKEN, '--markdown']);
+    assert.equal(resMd.status, 0);
+    assert.ok(resMd.stdout.includes('## MCP RFC 9728 Compliance Report — PASS (10/10)'));
+    assert.ok(resMd.stdout.includes('| # | Status | Check | Details |'));
+    assert.ok(!resMd.stdout.includes(SECRET_TOKEN), 'Bearer token leaked in Markdown report');
+    console.log('PASS (c): --markdown output valid & token redacted');
+
+    // OAuth server without --token -> 7/7 applicable PASS, 3 SKIP, exit 0
+    const resNoTok = await runCli([compliantUrl, '--allow-http-localhost', '--json']);
+    assert.equal(resNoTok.status, 0);
+    const noTokJson = JSON.parse(resNoTok.stdout);
+    assert.equal(noTokJson.summary.passed, 7);
+    assert.equal(noTokJson.summary.failed, 0);
+    assert.equal(noTokJson.summary.skipped, 3);
+    assert.equal(noTokJson.summary.score, '7/7');
+    console.log('PASS (d): OAuth server without --token -> 7/7 applicable PASS, 3 SKIP (exit 0)');
+
+    // (b) Misconfigured static-key server -> FAIL (exit 1) with exact remediation hints
+    const resFail = await runCli([staticUrl, '--allow-http-localhost', '--markdown']);
+    assert.equal(resFail.status, 1, `Expected exit 1 for static-key server, got ${resFail.status}`);
+    assert.ok(resFail.stdout.includes('FAIL'), 'Expected FAIL status in report');
+    assert.ok(resFail.stdout.includes('### Remediation Hints'), 'Expected Remediation Hints section in Markdown');
+    assert.ok(resFail.stdout.includes('WWW-Authenticate: Bearer resource_metadata='), 'Expected WWW-Authenticate remediation');
+    assert.ok(resFail.stdout.includes('code_challenge_methods_supported'), 'Expected PKCE S256 remediation');
+    assert.ok(resFail.stdout.includes('Access-Control-Expose-Headers: Mcp-Session-Id'), 'Expected CORS expose header remediation');
+    assert.ok(resFail.stdout.includes('308'), 'Expected trailing-slash 308/404 remediation');
+    console.log('PASS (e): Misconfigured static-key server -> FAIL (exit 1) with remediation hints');
+
+    // (c) Public SSE MCP server -> 7/7 applicable PASS, 3 SKIP, exit 0
+    const resPub = await runCli([publicUrl, '--allow-http-localhost', '--public-mcp', '--json']);
+    assert.equal(resPub.status, 0, `Expected exit 0 for public SSE server:\n${resPub.stdout}\n${resPub.stderr}`);
+    const pubJson = JSON.parse(resPub.stdout);
+    assert.equal(pubJson.summary.passed, 7);
+    assert.equal(pubJson.summary.skipped, 3);
+    assert.equal(pubJson.summary.failed, 0);
+    assert.equal(pubJson.summary.allPassed, true);
+    assert.equal(pubJson.checks.find((c) => c.id === 'jsonrpc-initialize').evidence.transport, 'sse');
+    console.log('PASS (f): Public SSE MCP server (--public-mcp) -> 7/7 applicable PASS (exit 0)');
+
+    // Loopback HTTP without --allow-http-localhost -> FAIL exit 1
+    const resNoAllow = await runCli([compliantUrl, '--json']);
+    assert.equal(resNoAllow.status, 1);
+    const noAllowJson = JSON.parse(resNoAllow.stdout);
+    assert.equal(noAllowJson.checks[0].status, 'FAIL');
+    assert.ok(noAllowJson.checks[0].detail.includes('--allow-http-localhost'));
+    console.log('PASS (g): Plain http:// rejected when --allow-http-localhost is omitted');
+
+    // action.yml smoke test (pass + fail paths)
+    const actionYaml = fs.readFileSync(ACTION_YML_PATH, 'utf8');
+    assert.ok(actionYaml.includes("using: 'composite'"));
+    assert.ok(actionYaml.includes('GITHUB_STEP_SUMMARY'));
+    assert.ok(actionYaml.includes('actions/setup-node@v4'));
+    const script = extractActionRunScript(actionYaml);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-probe-action-'));
+    try {
+      const summaryFile = path.join(tmpDir, 'summary.md');
+      const outputFile = path.join(tmpDir, 'output.txt');
+
+      const actionPass = await runCmd('bash', ['-c', script], {
+        ACTION_PATH: REPO_ROOT,
+        RUNNER_TEMP: tmpDir,
+        GITHUB_STEP_SUMMARY: summaryFile,
+        GITHUB_OUTPUT: outputFile,
+        PROBE_URL: compliantUrl,
+        MCP_PROBE_TOKEN: SECRET_TOKEN,
+        PROBE_PUBLIC_MCP: 'false',
+        PROBE_ALLOW_HTTP_LOCALHOST: 'true',
+        PROBE_TIMEOUT_MS: '10000',
+        PROBE_FAIL_ON_ERROR: 'true',
+      });
+      assert.equal(actionPass.status, 0, `action.yml pass smoke failed:\n${actionPass.stderr}\n${actionPass.stdout}`);
+      const summaryText = fs.readFileSync(summaryFile, 'utf8');
+      const outputText = fs.readFileSync(outputFile, 'utf8');
+      assert.ok(summaryText.includes('## MCP RFC 9728 Compliance Report — PASS (10/10)'));
+      assert.ok(!summaryText.includes(SECRET_TOKEN));
+      assert.ok(outputText.includes('all-passed=true'));
+      assert.ok(outputText.includes('score=10/10'));
+      assert.ok(outputText.includes('total=10'));
+
+      // Now verify fail-on-error path on static-key server
+      const summaryFail = path.join(tmpDir, 'summary-fail.md');
+      const outputFail = path.join(tmpDir, 'output-fail.txt');
+      const actionFail = await runCmd('bash', ['-c', script], {
+        ACTION_PATH: REPO_ROOT,
+        RUNNER_TEMP: tmpDir,
+        GITHUB_STEP_SUMMARY: summaryFail,
+        GITHUB_OUTPUT: outputFail,
+        PROBE_URL: staticUrl,
+        MCP_PROBE_TOKEN: '',
+        PROBE_PUBLIC_MCP: 'false',
+        PROBE_ALLOW_HTTP_LOCALHOST: 'true',
+        PROBE_TIMEOUT_MS: '10000',
+        PROBE_FAIL_ON_ERROR: 'true',
+      });
+      assert.equal(actionFail.status, 1, 'Expected action.yml fail-on-error to exit 1');
+      assert.ok(fs.readFileSync(summaryFail, 'utf8').includes('### Remediation Hints'));
+      assert.ok(fs.readFileSync(outputFail, 'utf8').includes('all-passed=false'));
+      console.log('PASS (h): action.yml composite step smoke test (pass + fail paths)');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    console.log('\nAll self-tests passed.');
+  } finally {
+    await Promise.all([close(compliant.server), close(staticKeyServer), close(publicSseServer)]);
+  }
+}
+
+runTests().catch((err) => {
+  console.error('SELFTEST FAILED:', err);
+  process.exit(1);
+});

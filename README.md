@@ -1,0 +1,177 @@
+# mcp-rfc9728-probe
+
+**Zero-dependency Node 22 CLI & GitHub Action that probes any remote Streamable HTTP MCP server across 10 RFC 9728, OAuth 2.1 (PKCE `S256`), CORS, and JSON-RPC compliance checks.**
+
+Built for teams shipping remote MCP servers to **Claude**, **ChatGPT**, and **Cursor** who want fast CI verification before submission—without pulling in a single npm dependency.
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![Node.js >=22](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](https://nodejs.org/)
+[![Dependencies: 0](https://img.shields.io/badge/dependencies-0-success.svg)](./package.json)
+
+> **Try it in your browser:** [Live MCP OAuth 2.1 Linter](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app) · [Free RFC 9728 Metadata Generator](https://yibai2175-ai.github.io/tools/rfc9728-generator/) · [Reference Server: `mcp-oauth21-starter`](https://github.com/yibai2175-ai/mcp-oauth21-starter)
+
+---
+
+## Why This Exists
+
+Remote MCP directories reject servers for predictable, silent protocol bugs: missing `resource_metadata` in `401 WWW-Authenticate`, trailing-slash mismatches between `/mcp` and `/mcp/`, missing PKCE `S256`, stripped `Mcp-Session-Id` CORS headers, missing `readOnlyHint`/`destructiveHint` annotations, or broken `-32600` JSON-RPC error handling.
+
+`mcp-rfc9728-probe` catches all 10 in under a second—locally in your terminal or automatically on every PR with a Markdown summary written to `$GITHUB_STEP_SUMMARY`.
+
+---
+
+## Quick Start (CLI)
+
+Requires **Node.js 22+**. Zero dependencies to install.
+
+```bash
+# Run directly from a local clone
+node bin/mcp-rfc9728-probe.mjs https://mcp.example.com/mcp
+
+# Or install globally via npm / GitHub
+npm install -g github:yibai2175-ai/mcp-rfc9728-probe
+mcp-rfc9728-probe https://mcp.example.com/mcp
+```
+
+### Common Workflows
+
+```bash
+# Full 10/10 check with an OAuth Bearer token (prefer MCP_PROBE_TOKEN env var in CI)
+MCP_PROBE_TOKEN="$TOKEN" node bin/mcp-rfc9728-probe.mjs https://mcp.example.com/mcp
+
+# Machine-readable JSON output
+node bin/mcp-rfc9728-probe.mjs https://mcp.example.com/mcp --json
+
+# GitHub-flavored Markdown report
+node bin/mcp-rfc9728-probe.mjs https://mcp.example.com/mcp --markdown
+
+# Intentionally public (unauthenticated) Streamable HTTP MCP endpoint
+node bin/mcp-rfc9728-probe.mjs https://mcp.example.com/mcp --public-mcp
+
+# Local development server on loopback HTTP
+node bin/mcp-rfc9728-probe.mjs http://127.0.0.1:8080/mcp --allow-http-localhost --token dev-token
+
+# Run the built-in mock server verification suite
+node bin/mcp-rfc9728-probe.mjs --self-test
+```
+
+### CLI Options
+
+| Flag | Description |
+|------|-------------|
+| `--json` | Output structured JSON report |
+| `--markdown` | Output GitHub-flavored Markdown report |
+| `--token <bearer>` | Bearer token for authenticated `initialize`, `tools/list`, and `-32600` checks (or set `MCP_PROBE_TOKEN`) |
+| `--public-mcp` | Treat endpoint as intentionally public (skips OAuth 2.1 / RFC 9728 checks #2–#4) |
+| `--allow-http-localhost` | Allow `http://` scheme on loopback hosts (`localhost`, `127.0.0.1`, `::1`) only |
+| `--timeout <ms>` | Per-request timeout in milliseconds (default: `10000`) |
+| `--origin <url>` | `Origin` header sent during CORS preflight check (default: `https://claude.ai`) |
+| `--self-test` | Run the built-in compliant & static-key mock server test suite |
+| `-v, --version` | Print version |
+| `-h, --help` | Show help message |
+
+**Exit codes:** `0` when all applicable checks pass, `1` when any applicable check fails (or on invalid invocation). Bearer tokens are redacted from all text, JSON, and Markdown outputs.
+
+---
+
+## GitHub Action (CI / PR Compliance Gate)
+
+Drop this into `.github/workflows/mcp-compliance.yml` to probe staging/production after every deploy and post a formatted compliance report straight to `$GITHUB_STEP_SUMMARY`:
+
+```yaml
+name: MCP RFC 9728 Compliance
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe remote MCP endpoint
+        id: mcp_probe
+        uses: yibai2175-ai/mcp-rfc9728-probe@v1.0.0
+        with:
+          url: https://mcp.example.com/mcp
+          token: ${{ secrets.MCP_PROBE_TOKEN }} # optional; omit for unauth 7/7 check
+          fail-on-error: 'true'
+
+      - name: Print score
+        if: always()
+        run: echo "Compliance score: ${{ steps.mcp_probe.outputs.score }} (passed=${{ steps.mcp_probe.outputs.all-passed }})"
+```
+
+### Action Outputs
+
+| Output | Example | Description |
+|--------|---------|-------------|
+| `all-passed` | `true` | `"true"` when all applicable checks pass |
+| `score` | `10/10` | Score formatted as `<passed>/<applicable>` |
+| `passed` | `10` | Count of passing checks |
+| `failed` | `0` | Count of failing checks |
+| `skipped` | `0` | Count of skipped checks |
+| `applicable` | `10` | Non-skipped checks evaluated |
+| `total` | `10` | Total check count (`10`) |
+| `json-path` | `/tmp/mcp-rfc9728-probe.json` | Path to full structured JSON report |
+
+---
+
+## The 10 Compliance Checks
+
+| # | Check ID | What It Verifies |
+|---:|----------|------------------|
+| 1 | `canonical-https-uri` | HTTPS enforced, no userinfo/query/fragment, canonical `/mcp` path with no trailing slash |
+| 2 | `www-authenticate-challenge` | Unauthenticated `POST` returns `401` with `WWW-Authenticate: Bearer resource_metadata="..."` |
+| 3 | `protected-resource-metadata` | `/.well-known/oauth-protected-resource` returns valid JSON, exact `resource` match, and non-empty `authorization_servers` |
+| 4 | `authorization-server-pkce-s256` | RFC 8414 / OIDC Authorization Server metadata matches issuer and includes `"S256"` in `code_challenge_methods_supported` |
+| 5 | `cors-preflight-options` | `OPTIONS` returns `2xx` with `Access-Control-Allow-Origin`, `POST` allowed method, and required headers |
+| 6 | `cors-expose-mcp-session-id` | `Access-Control-Expose-Headers` explicitly includes `Mcp-Session-Id` (not just `*`) |
+| 7 | `jsonrpc-initialize` | `POST /mcp` JSON-RPC `initialize` returns valid `2.0` response (JSON or SSE `text/event-stream`) |
+| 8 | `tools-list-schema-annotations` | `tools/list` tools define `name`, `description`, `inputSchema` (`type: "object"`), and boolean `readOnlyHint`/`destructiveHint` |
+| 9 | `invalid-jsonrpc-32600` | Invalid JSON-RPC request object (`{"foo":"bar"}`) returns JSON-RPC error `-32600` |
+| 10 | `trailing-slash-safety` | `POST /mcp/` safely rejects (`400`/`404`/`405`/`421`) or issues `308` to exact canonical URI (no `200`, `301`, or `302`) |
+
+> **Note on auth modes:** When running without `--token` on a properly protected OAuth server, checks #7–#9 report `SKIP` (because the `401` auth gate blocks unauthenticated RPC calls) and the CLI exits `0` when checks #1–#6 and #10 pass (`7/7`). Pass `--token <bearer>` (or `MCP_PROBE_TOKEN`) for the full `10/10` verification.
+
+---
+
+## Programmatic Usage
+
+```js
+import { runProbe, formatMarkdownReport } from './lib/probe.mjs';
+
+const report = await runProbe('https://mcp.example.com/mcp', {
+  token: process.env.MCP_PROBE_TOKEN,
+  timeoutMs: 10_000,
+});
+
+console.log(report.summary.score); // e.g. "10/10"
+console.log(formatMarkdownReport(report));
+```
+
+---
+
+## Failed Checks? Fix Them Fast
+
+| Resource | What You Get |
+|----------|--------------|
+| **[Live MCP Linter](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app)** | Instant browser-based diagnostics against any public HTTPS MCP URL |
+| **[RFC 9728 Metadata Generator](https://yibai2175-ai.github.io/tools/rfc9728-generator/)** | Copy-paste `/.well-known/oauth-protected-resource` JSON & `WWW-Authenticate` header snippets |
+| **[`mcp-oauth21-starter` (MIT)](https://github.com/yibai2175-ai/mcp-oauth21-starter)** | Minimal open-source OAuth 2.1 + PKCE `S256` Streamable HTTP MCP starter repo |
+| **[Pack 06 v3.0 — 12 Production Templates (`$19 w/ MCP19`)](https://yibai4.gumroad.com/l/wzhtph)** | Complete hardened templates for Cloudflare Workers, Node, Python, FastAPI, reverse proxies, and directory submissions |
+| **[48h Migration Sprint (`$149`)](https://yibai4.gumroad.com/l/tzjabr)** | Done-for-you migration from legacy static API keys or SSE to compliant RFC 9728 + OAuth 2.1 Streamable HTTP in 48 hours |
+
+---
+
+## Development & Self-Test
+
+```bash
+npm run check   # node --check syntax verification
+npm test        # runs full mock server & action.yml smoke test suite
+```
+
+## License
+
+MIT © [Yibai Studio / ActionBridge Labs](https://github.com/yibai2175-ai) · Contact: `yibai2175@gmail.com`
