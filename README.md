@@ -4,11 +4,20 @@
 
 Built for teams shipping remote MCP servers to **Claude**, **ChatGPT**, and **Cursor** who want fast CI verification before submission—without pulling in a single npm dependency.
 
+[![CI](https://github.com/yibai2175-ai/mcp-rfc9728-probe/actions/workflows/ci.yml/badge.svg)](https://github.com/yibai2175-ai/mcp-rfc9728-probe/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Node.js >=22](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](https://nodejs.org/)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-success.svg)](./package.json)
 
 > **Try it in your browser:** [Live MCP OAuth 2.1 Linter](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app) · [Free RFC 9728 Metadata Generator](https://yibai2175-ai.github.io/tools/rfc9728-generator/) · [Reference Server: `mcp-oauth21-starter`](https://github.com/yibai2175-ai/mcp-oauth21-starter)
+
+---
+
+## Visual Preview & Case Study
+
+![Probing Remote MCP Servers for RFC 9728 & OAuth 2.1 Compliance in CI](https://yibai2175-ai.github.io/assets/devto/fig_5333139.png)
+
+> **See how these checks ship in production:** [48h Stripe Custom GPT to OAuth 2.1 MCP Migration Case Study](https://yibai2175-ai.github.io/case-studies/stripe-gpt-to-mcp-48h/)
 
 ---
 
