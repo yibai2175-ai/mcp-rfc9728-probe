@@ -71,14 +71,14 @@ node bin/mcp-rfc9728-probe.mjs --self-test
 
 ### Copy-Paste Fix Snippets (`--fix-snippet`)
 
-`--fix-snippet express|cloudflare|fastapi` works offline (with optional `<url>` to tailor canonical URI and metadata path) and outputs ready-to-paste middleware fixing the top 4 measured failures from the 40-server benchmark:
+`--fix-snippet express|cloudflare|fastapi` works offline (with optional `<url>` to tailor canonical URI and metadata path) and outputs ready-to-paste middleware fixing the top 4 measured failures (the verbatim CLI header below prints the initial **40-server** benchmark snapshot; see the updated **52-server** benchmark below):
 
-1. `cors-expose-mcp-session-id` (`85.0%` missing) — explicit `Access-Control-Expose-Headers: Mcp-Session-Id`
-2. `cors-preflight-options` (`57.5%` failing) — `OPTIONS` `204` preflight headers
-3. `trailing-slash-safety` (`55.0%` failing) — `HTTP 308` permanent redirect `/mcp/` → `/mcp` before auth middleware
-4. `protected-resource-metadata` (`17.9%` failing) — RFC 9728 `/.well-known/oauth-protected-resource` route + `401 WWW-Authenticate` helper
+1. `cors-expose-mcp-session-id` (`85.0%` missing in 40-server snapshot; `84.6%` across 52 servers) — explicit `Access-Control-Expose-Headers: Mcp-Session-Id`
+2. `cors-preflight-options` (`57.5%` failing in 40-server snapshot; `53.8%` across 52 servers) — `OPTIONS` `204` preflight headers
+3. `trailing-slash-safety` (`55.0%` failing in 40-server snapshot; `57.7%` across 52 servers) — `HTTP 308` permanent redirect `/mcp/` → `/mcp` before auth middleware
+4. `protected-resource-metadata` (`17.9%` failing in 40-server snapshot; `25.0%` across 40 OAuth servers in 52-server study) — RFC 9728 `/.well-known/oauth-protected-resource` route + `401 WWW-Authenticate` helper
 
-Prefer a browser UI? Open the free **[MCP CORS / HTTP 308 / RFC 9728 Middleware Generator](https://yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/)**.
+Prefer a browser UI? Open the free **[MCP CORS / HTTP 308 / RFC 9728 Middleware Generator](https://yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/)**, **[RFC 9728 PRM JSON Generator (#23)](https://yibai2175-ai.github.io/tools/rfc9728-prm-json-generator/)**, or **[307/308, CORS & JSON-RPC Simulator (#26)](https://yibai2175-ai.github.io/tools/mcp-error-cors-redirect-simulator/)**.
 
 ```bash
 $ node bin/mcp-rfc9728-probe.mjs --fix-snippet express | head -n 16
@@ -228,10 +228,12 @@ console.log(formatMarkdownReport(report));
 
 | Resource | What You Get |
 |----------|--------------|
-| **[Live MCP Linter (`v2.2.0`)](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app)** | ActionBridge MCP `v2.2.0` (12 tools, 24-model `/lab v6.5`) — instant browser-based diagnostics against any public HTTPS MCP URL |
-| **[RFC 9728 Metadata Generator](https://yibai2175-ai.github.io/tools/rfc9728-generator/)** | Copy-paste `/.well-known/oauth-protected-resource` JSON & `WWW-Authenticate` header snippets |
+| **[Live MCP Linter (`v2.2.0`)](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app)** | ActionBridge MCP `v2.2.0` (18 tools, 5-tab `/playground` w/ 36 presets, 24-model `/lab v6.5`) — instant browser-based diagnostics |
+| **[RFC 9728 Metadata & PRM Generators (#23)](https://yibai2175-ai.github.io/tools/rfc9728-prm-json-generator/)** | Copy-paste `/.well-known/oauth-protected-resource` JSON, comma-bug-free `WWW-Authenticate` & middleware snippets |
+| **[JWT `aud`/PKCE Inspector (#24)](https://yibai2175-ai.github.io/tools/mcp-jwt-aud-pkce-inspector/)** | Offline 6-point RFC 8707 JWT `aud`/`iss`/`scope`/`exp` validator & Web Crypto PKCE `S256` verifier |
 | **[`mcp-oauth21-starter` (MIT)](https://github.com/yibai2175-ai/mcp-oauth21-starter)** | Minimal open-source OAuth 2.1 + PKCE `S256` Streamable HTTP MCP starter repo |
-| **[Pack 06 v6.0 — 22 Production Templates / 66 Tools (`$19 w/ MCP19`)](https://yibai4.gumroad.com/l/wzhtph)** | Complete hardened templates for Cloudflare Workers, Node, Python, FastAPI, reverse proxies, and directory submissions |
+| **[Pack 06 `v6.0` — 22 Production Templates / 66 Tools (`$19 w/ MCP19`)](https://yibai4.gumroad.com/l/wzhtph)** | Complete hardened templates for Cloudflare Workers, Node, Python, FastAPI, reverse proxies, and directory submissions |
+| **[All-Access Mega-Bundle `v6.4 Master` (`$45 w/ BUNDLE45`)](https://yibai4.gumroad.com/l/hrtmnw)** | `438` entries (`$135` individual value, reg. `$59`) — Packs 01–06 + all STEM Suites |
 | **[48h Migration Sprint (`$149`)](https://yibai4.gumroad.com/l/tzjabr)** | Done-for-you migration from legacy static API keys or SSE to compliant RFC 9728 + OAuth 2.1 Streamable HTTP in 48 hours |
 
 ---
@@ -245,19 +247,20 @@ npm test        # runs full mock server & action.yml smoke test suite
 
 ---
 
-## Live Playground & 40-Server 2026 Benchmark
+## Live Playground & 52-Server 2026 Benchmark
 
-Test real Streamable HTTP MCP workflows and inspect live compliance findings across **40 remote MCP servers** (`28` OAuth, `12` public):
+Test real Streamable HTTP MCP workflows and inspect live compliance findings across **52 remote MCP servers** (`40` OAuth, `12` public; `0` URL overlap):
 
-- **Empirical Headline Stats (2026-12-22):** **`182/286` applicable checks PASS (`63.6%`)** · **`3/40` (`7.5%`) perfect `7/7`** (`ActionBridge MCP`, `WorkOS`, `Firecrawl`) · **`34/40` (`85.0%`)** missing `Access-Control-Expose-Headers: Mcp-Session-Id` · **`23/40` (`57.5%`)** failing `OPTIONS` CORS preflight · **`22/40` (`55.0%`)** failing `/mcp/` trailing-slash safety · **`5/28` (`17.9%`)** invalid/missing RFC 9728 Protected Resource Metadata · **`7/14` (`50.0%`)** failing invalid JSON-RPC `-32600` · **`13,206 / 55,767` est. tokens saveable (`23.7%`)** in the 10-public-server token-budget subset (mean guard score `66.2/100`, median `72.0/100`).
+- **Canonical 52-Server Stats (`2026-12-22T02:26Z–04:25Z UTC`):** **`228/379` applicable checks PASS (`60.2%`)** · **`3/52` (`5.8%`) perfect `7/7`** (`WorkOS`, `ActionBridge MCP`, `Firecrawl`) · **`44/52` (`84.6%`)** missing `Access-Control-Expose-Headers: Mcp-Session-Id` · **`30/52` (`57.7%`)** failing `/mcp/` trailing-slash safety · **`28/52` (`53.8%`)** failing `OPTIONS` CORS preflight · **`10/40` (`25.0%`)** invalid/missing RFC 9728 PRM or `401 WWW-Authenticate` · **`10/17` (`58.8%`)** failing invalid JSON-RPC `-32600` · **`13,206 / 55,767` est. tokens saveable (`23.7%`)** in the 10-public-server token-budget subset (mean guard score `66.2/100`, median `72.0/100`).
 
 | Resource | Link |
 | :--- | :--- |
-| **Live 12-Tool MCP Playground** (zero API key) | [actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground) |
-| **40-Server 2026 Compliance Benchmark Report** | [yibai2175-ai.github.io/reports/mcp-2026-compliance-benchmark/](https://yibai2175-ai.github.io/reports/mcp-2026-compliance-benchmark/) |
-| **Free CORS / HTTP 308 / RFC 9728 Middleware Generator** | [yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/](https://yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/) |
-| **Pack 06 — Production MCP & OAuth 2.1 Server Kit** | [yibai4.gumroad.com/l/wzhtph](https://yibai4.gumroad.com/l/wzhtph) |
-| **48h Done-For-You MCP Migration Sprint** | [yibai4.gumroad.com/l/tzjabr](https://yibai4.gumroad.com/l/tzjabr) |
+| **Live 5-Tab MCP Playground** (18 tools / 36 presets, zero API key) | [actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground) |
+| **52-Server 2026 Compliance Benchmark Report** | [EN](https://yibai2175-ai.github.io/reports/mcp-2026-compliance-benchmark/) · [&#26085;&#26412;&#35486;](https://yibai2175-ai.github.io/jp/reports/mcp-2026-compliance-benchmark/) |
+| **Free Browser Tools (`27/27` EN/JP, incl. #23–#26)** | [PRM Generator](https://yibai2175-ai.github.io/tools/rfc9728-prm-json-generator/) · [JWT/PKCE](https://yibai2175-ai.github.io/tools/mcp-jwt-aud-pkce-inspector/) · [`stdio`→HTTP](https://yibai2175-ai.github.io/tools/mcp-stdio-to-streamable-http-migrator/) · [307/308 Simulator](https://yibai2175-ai.github.io/tools/mcp-error-cors-redirect-simulator/) |
+| **Pack 06 `v6.0` — Production MCP & OAuth 2.1 Kit (`$19 w/ MCP19`)** | [yibai4.gumroad.com/l/wzhtph](https://yibai4.gumroad.com/l/wzhtph) |
+| **Bundle `v6.4 Master` (`438` entries, `$135 → $45 w/ BUNDLE45`)** | [yibai4.gumroad.com/l/hrtmnw](https://yibai4.gumroad.com/l/hrtmnw) |
+| **48h Done-For-You MCP Migration Sprint (`$149`)** | [yibai4.gumroad.com/l/tzjabr](https://yibai4.gumroad.com/l/tzjabr) |
 
 ---
 
