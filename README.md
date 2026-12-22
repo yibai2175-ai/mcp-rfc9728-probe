@@ -157,10 +157,10 @@ console.log(formatMarkdownReport(report));
 
 | Resource | What You Get |
 |----------|--------------|
-| **[Live MCP Linter](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app)** | Instant browser-based diagnostics against any public HTTPS MCP URL |
+| **[Live MCP Linter (`v2.2.0`)](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app)** | ActionBridge MCP `v2.2.0` (12 tools, 24-model `/lab v6.5`) — instant browser-based diagnostics against any public HTTPS MCP URL |
 | **[RFC 9728 Metadata Generator](https://yibai2175-ai.github.io/tools/rfc9728-generator/)** | Copy-paste `/.well-known/oauth-protected-resource` JSON & `WWW-Authenticate` header snippets |
 | **[`mcp-oauth21-starter` (MIT)](https://github.com/yibai2175-ai/mcp-oauth21-starter)** | Minimal open-source OAuth 2.1 + PKCE `S256` Streamable HTTP MCP starter repo |
-| **[Pack 06 v3.0 — 12 Production Templates (`$19 w/ MCP19`)](https://yibai4.gumroad.com/l/wzhtph)** | Complete hardened templates for Cloudflare Workers, Node, Python, FastAPI, reverse proxies, and directory submissions |
+| **[Pack 06 v6.0 — 22 Production Templates / 66 Tools (`$19 w/ MCP19`)](https://yibai4.gumroad.com/l/wzhtph)** | Complete hardened templates for Cloudflare Workers, Node, Python, FastAPI, reverse proxies, and directory submissions |
 | **[48h Migration Sprint (`$149`)](https://yibai4.gumroad.com/l/tzjabr)** | Done-for-you migration from legacy static API keys or SSE to compliant RFC 9728 + OAuth 2.1 Streamable HTTP in 48 hours |
 
 ---
