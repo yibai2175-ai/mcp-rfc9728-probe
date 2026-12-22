@@ -51,8 +51,13 @@ MCP_PROBE_TOKEN="$TOKEN" node bin/mcp-rfc9728-probe.mjs https://mcp.example.com/
 # Machine-readable JSON output
 node bin/mcp-rfc9728-probe.mjs https://mcp.example.com/mcp --json
 
-# GitHub-flavored Markdown report
+# GitHub-flavored Markdown report with compliance badge & check summary table
 node bin/mcp-rfc9728-probe.mjs https://mcp.example.com/mcp --markdown
+
+# Generate copy-paste middleware fixing the top 4 measured failures
+node bin/mcp-rfc9728-probe.mjs --fix-snippet express
+node bin/mcp-rfc9728-probe.mjs --fix-snippet cloudflare https://api.example.com/mcp
+node bin/mcp-rfc9728-probe.mjs --fix-snippet fastapi
 
 # Intentionally public (unauthenticated) Streamable HTTP MCP endpoint
 node bin/mcp-rfc9728-probe.mjs https://mcp.example.com/mcp --public-mcp
@@ -64,12 +69,69 @@ node bin/mcp-rfc9728-probe.mjs http://127.0.0.1:8080/mcp --allow-http-localhost 
 node bin/mcp-rfc9728-probe.mjs --self-test
 ```
 
+### Copy-Paste Fix Snippets (`--fix-snippet`)
+
+`--fix-snippet express|cloudflare|fastapi` works offline (with optional `<url>` to tailor canonical URI and metadata path) and outputs ready-to-paste middleware fixing the top 4 measured failures from the 40-server benchmark:
+
+1. `cors-expose-mcp-session-id` (`85.0%` missing) — explicit `Access-Control-Expose-Headers: Mcp-Session-Id`
+2. `cors-preflight-options` (`57.5%` failing) — `OPTIONS` `204` preflight headers
+3. `trailing-slash-safety` (`55.0%` failing) — `HTTP 308` permanent redirect `/mcp/` → `/mcp` before auth middleware
+4. `protected-resource-metadata` (`17.9%` failing) — RFC 9728 `/.well-known/oauth-protected-resource` route + `401 WWW-Authenticate` helper
+
+Prefer a browser UI? Open the free **[MCP CORS / HTTP 308 / RFC 9728 Middleware Generator](https://yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/)**.
+
+```bash
+$ node bin/mcp-rfc9728-probe.mjs --fix-snippet express | head -n 16
+// mcp-rfc9728-probe --fix-snippet express
+// Fixes the top 4 measured Streamable HTTP MCP failures:
+//   1. cors-expose-mcp-session-id  (85.0% failing)
+//   2. cors-preflight-options      (57.5% failing)
+//   3. trailing-slash-safety       (55.0% failing)
+//   4. protected-resource-metadata (17.9% failing)
+// Interactive generator: https://yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/
+
+const CANONICAL_RESOURCE = "https://mcp.example.com/mcp";
+const RESOURCE_PATH = "/mcp";
+const PRM_PATH = "/.well-known/oauth-protected-resource/mcp";
+const AUTH_SERVERS = ["https://auth.example.com"];
+const ALLOWED_ORIGINS = new Set([
+  "https://claude.ai",
+  'https://chatgpt.com',
+]);
+```
+
+### Markdown Compliance Badge & Table (`--markdown`)
+
+```markdown
+## MCP RFC 9728 Compliance Report — PASS (7/7)
+
+![MCP RFC 9728 Compliance](https://img.shields.io/badge/MCP%20RFC%209728-7%2F7%20PASS-brightgreen)
+
+- **Target:** `https://mcp.example.com/mcp`
+- **Mode:** `oauth`
+- **Passed:** 7 | **Failed:** 0 | **Skipped:** 3
+
+| # | Status | Check | Details |
+|---:|:------:|-------|---------|
+| 1 | `PASS` | HTTPS + canonical no-trailing-slash /mcp URI | Canonical URI valid: https://mcp.example.com/mcp |
+| 2 | `PASS` | 401 WWW-Authenticate: Bearer resource_metadata=... challenge header | HTTP 401 with Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp" |
+| 3 | `PASS` | /.well-known/oauth-protected-resource JSON validity & resource exact match | Valid RFC 9728 metadata; resource exact match; 1 authorization server(s). |
+| 4 | `PASS` | authorization_servers metadata code_challenge_methods_supported includes S256 | Verified 1 authorization server(s); all advertise PKCE "S256". |
+| 5 | `PASS` | OPTIONS CORS preflight support | OPTIONS returned HTTP 204; ACAO="https://claude.ai". |
+| 6 | `PASS` | Access-Control-Expose-Headers includes Mcp-Session-Id | Mcp-Session-Id exposed on OPTIONS and POST. |
+| 7 | `SKIP` | POST /mcp JSON-RPC initialize response | Skipped authenticated initialize: pass --token <bearer>. |
+| 8 | `SKIP` | tools/list schema & annotations (readOnlyHint/destructiveHint) | Skipped authenticated tools/list. |
+| 9 | `SKIP` | Invalid JSON-RPC -32600 error handling | Skipped invalid JSON-RPC test. |
+| 10 | `PASS` | Trailing-slash /mcp/ redirect/rejection safety | Trailing-slash POST returned safe HTTP 308 Permanent Redirect. |
+```
+
 ### CLI Options
 
 | Flag | Description |
 |------|-------------|
 | `--json` | Output structured JSON report |
-| `--markdown` | Output GitHub-flavored Markdown report |
+| `--markdown` | Output GitHub-flavored Markdown report with shields.io compliance badge & summary table |
+| `--fix-snippet <stack>` | Output copy-paste middleware (`express`, `cloudflare`, or `fastapi`) fixing top 4 measured failures |
 | `--token <bearer>` | Bearer token for authenticated `initialize`, `tools/list`, and `-32600` checks (or set `MCP_PROBE_TOKEN`) |
 | `--public-mcp` | Treat endpoint as intentionally public (skips OAuth 2.1 / RFC 9728 checks #2–#4) |
 | `--allow-http-localhost` | Allow `http://` scheme on loopback hosts (`localhost`, `127.0.0.1`, `::1`) only |
@@ -79,7 +141,7 @@ node bin/mcp-rfc9728-probe.mjs --self-test
 | `-v, --version` | Print version |
 | `-h, --help` | Show help message |
 
-**Exit codes:** `0` when all applicable checks pass, `1` when any applicable check fails (or on invalid invocation). Bearer tokens are redacted from all text, JSON, and Markdown outputs.
+**Exit codes:** `0` when all applicable checks pass (or snippet/help/version printed), `1` when any applicable check fails (or on invalid invocation). Bearer tokens are redacted from all text, JSON, and Markdown outputs.
 
 ---
 

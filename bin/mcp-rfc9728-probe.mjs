@@ -16,9 +16,11 @@ import {
   VERSION,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_ORIGIN,
+  FIX_SNIPPET_STACKS,
   runProbe,
   formatTextReport,
   formatMarkdownReport,
+  generateFixSnippet,
 } from '../lib/probe.mjs';
 
 const HELP_TEXT = `mcp-rfc9728-probe v${VERSION}
@@ -26,11 +28,14 @@ Probe a Streamable HTTP MCP endpoint across 10 RFC 9728 / OAuth 2.1 compliance c
 
 Usage:
   mcp-rfc9728-probe <https://mcp.example.com/mcp> [options]
+  mcp-rfc9728-probe --fix-snippet <express|cloudflare|fastapi> [url]
   mcp-rfc9728-probe --self-test
 
 Options:
   --json                  Output structured JSON report
-  --markdown              Output GitHub-flavored Markdown report
+  --markdown              Output GitHub-flavored Markdown report with compliance badge
+  --fix-snippet <stack>   Print copy-paste middleware fixing the top 4 measured failures
+                          (stacks: ${FIX_SNIPPET_STACKS.join(', ')})
   --token <bearer>        Bearer token for authenticated initialize / tools/list / -32600 checks
                           (also reads MCP_PROBE_TOKEN env var to avoid exposing secrets in argv)
   --public-mcp            Treat endpoint as intentionally public (skips OAuth 2.1 / RFC 9728 checks)
@@ -41,8 +46,11 @@ Options:
   -v, --version           Print version
   -h, --help              Show this help message
 
+Interactive middleware generator:
+  https://yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/
+
 Exit codes:
-  0  All applicable compliance checks passed
+  0  All applicable compliance checks passed (or snippet/help/version printed)
   1  One or more compliance checks failed (or invalid invocation)
 `;
 
@@ -51,6 +59,7 @@ function parseArgs(argv) {
     url: null,
     json: false,
     markdown: false,
+    fixSnippet: null,
     token: process.env.MCP_PROBE_TOKEN || undefined,
     publicMcp: false,
     allowHttpLocalhost: false,
@@ -73,6 +82,26 @@ function parseArgs(argv) {
       opts.json = true;
     } else if (arg === '--markdown') {
       opts.markdown = true;
+    } else if (arg === '--fix-snippet') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) {
+        opts.error = `Missing value for --fix-snippet (expected: ${FIX_SNIPPET_STACKS.join(', ')})`;
+        return opts;
+      }
+      const stack = next.toLowerCase();
+      if (!FIX_SNIPPET_STACKS.includes(stack)) {
+        opts.error = `Invalid --fix-snippet stack "${next}" (expected: ${FIX_SNIPPET_STACKS.join(', ')})`;
+        return opts;
+      }
+      opts.fixSnippet = stack;
+      i += 1;
+    } else if (arg.startsWith('--fix-snippet=')) {
+      const val = arg.slice('--fix-snippet='.length).toLowerCase();
+      if (!val || !FIX_SNIPPET_STACKS.includes(val)) {
+        opts.error = `Invalid --fix-snippet stack "${val || ''}" (expected: ${FIX_SNIPPET_STACKS.join(', ')})`;
+        return opts;
+      }
+      opts.fixSnippet = val;
     } else if (arg === '--public-mcp') {
       opts.publicMcp = true;
     } else if (arg === '--allow-http-localhost') {
@@ -162,6 +191,19 @@ async function main() {
     const selftestPath = path.resolve(here, '..', 'test', 'selftest.mjs');
     const result = spawnSync(process.execPath, [selftestPath], { stdio: 'inherit' });
     process.exit(result.status === 0 ? 0 : 1);
+  }
+
+  if (opts.fixSnippet) {
+    if (opts.json || opts.markdown) {
+      process.stderr.write('Error: --fix-snippet cannot be combined with --json or --markdown.\n');
+      process.exit(1);
+    }
+    const snippet = generateFixSnippet(opts.fixSnippet, {
+      targetUrl: opts.url,
+      origin: opts.origin,
+    });
+    process.stdout.write(snippet);
+    process.exit(0);
   }
 
   if (!opts.url) {

@@ -426,9 +426,10 @@ async function runTests() {
     const resMd = await runCli([compliantUrl, '--allow-http-localhost', '--token', SECRET_TOKEN, '--markdown']);
     assert.equal(resMd.status, 0);
     assert.ok(resMd.stdout.includes('## MCP RFC 9728 Compliance Report — PASS (10/10)'));
+    assert.ok(resMd.stdout.includes('![MCP RFC 9728 Compliance](https://img.shields.io/badge/MCP%20RFC%209728-10%2F10%20PASS-brightgreen)'));
     assert.ok(resMd.stdout.includes('| # | Status | Check | Details |'));
     assert.ok(!resMd.stdout.includes(SECRET_TOKEN), 'Bearer token leaked in Markdown report');
-    console.log('PASS (c): --markdown output valid & token redacted');
+    console.log('PASS (c): --markdown output valid with compliance badge & token redacted');
 
     // OAuth server without --token -> 7/7 applicable PASS, 3 SKIP, exit 0
     const resNoTok = await runCli([compliantUrl, '--allow-http-localhost', '--json']);
@@ -444,12 +445,16 @@ async function runTests() {
     const resFail = await runCli([staticUrl, '--allow-http-localhost', '--markdown']);
     assert.equal(resFail.status, 1, `Expected exit 1 for static-key server, got ${resFail.status}`);
     assert.ok(resFail.stdout.includes('FAIL'), 'Expected FAIL status in report');
+    assert.ok(resFail.stdout.includes('![MCP RFC 9728 Compliance](https://img.shields.io/badge/MCP%20RFC%209728-'), 'Expected FAIL badge in Markdown');
+    assert.ok(resFail.stdout.includes('FAIL-red)'), 'Expected red badge for FAIL report');
     assert.ok(resFail.stdout.includes('### Remediation Hints'), 'Expected Remediation Hints section in Markdown');
     assert.ok(resFail.stdout.includes('WWW-Authenticate: Bearer resource_metadata='), 'Expected WWW-Authenticate remediation');
     assert.ok(resFail.stdout.includes('code_challenge_methods_supported'), 'Expected PKCE S256 remediation');
     assert.ok(resFail.stdout.includes('Access-Control-Expose-Headers: Mcp-Session-Id'), 'Expected CORS expose header remediation');
     assert.ok(resFail.stdout.includes('308'), 'Expected trailing-slash 308/404 remediation');
-    console.log('PASS (e): Misconfigured static-key server -> FAIL (exit 1) with remediation hints');
+    assert.ok(resFail.stdout.includes('--fix-snippet express|cloudflare|fastapi'), 'Expected --fix-snippet tip in Markdown remediation');
+    assert.ok(resFail.stdout.includes('https://yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/'), 'Expected middleware generator link');
+    console.log('PASS (e): Misconfigured static-key server -> FAIL (exit 1) with badge & remediation hints');
 
     // (c) Public SSE MCP server -> 7/7 applicable PASS, 3 SKIP, exit 0
     const resPub = await runCli([publicUrl, '--allow-http-localhost', '--public-mcp', '--json']);
@@ -525,6 +530,63 @@ async function runTests() {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+
+    // (i) --fix-snippet for all 3 stacks (standalone + syntax check)
+    const snippetTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-probe-snippets-'));
+    try {
+      for (const stack of ['express', 'cloudflare', 'fastapi']) {
+        const res = await runCli(['--fix-snippet', stack]);
+        assert.equal(res.status, 0, `Expected exit 0 for --fix-snippet ${stack}, got ${res.status}:\n${res.stderr}`);
+        assert.ok(res.stdout.includes('cors-expose-mcp-session-id'), `${stack} missing cors-expose-mcp-session-id`);
+        assert.ok(res.stdout.includes('cors-preflight-options'), `${stack} missing cors-preflight-options`);
+        assert.ok(res.stdout.includes('trailing-slash-safety'), `${stack} missing trailing-slash-safety`);
+        assert.ok(res.stdout.includes('protected-resource-metadata'), `${stack} missing protected-resource-metadata`);
+        assert.ok(res.stdout.includes('Access-Control-Expose-Headers'), `${stack} missing Access-Control-Expose-Headers`);
+        assert.ok(res.stdout.includes('Mcp-Session-Id'), `${stack} missing Mcp-Session-Id`);
+        assert.ok(res.stdout.includes('308'), `${stack} missing HTTP 308 redirect`);
+        assert.ok(res.stdout.includes('/.well-known/oauth-protected-resource'), `${stack} missing RFC 9728 route`);
+        assert.ok(
+          res.stdout.includes('https://yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/'),
+          `${stack} missing middleware generator link`,
+        );
+
+        if (stack === 'express' || stack === 'cloudflare') {
+          const snippetFile = path.join(snippetTmpDir, `${stack}.mjs`);
+          fs.writeFileSync(snippetFile, res.stdout, 'utf8');
+          const checkRes = await runCmd(process.execPath, ['--check', snippetFile]);
+          assert.equal(checkRes.status, 0, `${stack} snippet failed node --check:\n${checkRes.stderr}`);
+        } else if (stack === 'fastapi') {
+          const snippetFile = path.join(snippetTmpDir, 'fastapi_fix.py');
+          fs.writeFileSync(snippetFile, res.stdout, 'utf8');
+          const pyCheck = await runCmd('python3', ['-m', 'py_compile', snippetFile]);
+          assert.equal(pyCheck.status, 0, `fastapi snippet failed py_compile:\n${pyCheck.stderr}`);
+        }
+      }
+      console.log('PASS (i): --fix-snippet express|cloudflare|fastapi valid, complete & syntax-checked');
+    } finally {
+      fs.rmSync(snippetTmpDir, { recursive: true, force: true });
+    }
+
+    // (j) --fix-snippet=<stack> with custom URL tailors canonical URI & metadata path offline
+    const resTailored = await runCli(['https://api.acme.dev/v2/mcp/', '--fix-snippet=express']);
+    assert.equal(resTailored.status, 0, `Expected exit 0 for tailored snippet:\n${resTailored.stderr}`);
+    assert.ok(resTailored.stdout.includes('"https://api.acme.dev/v2/mcp"'), 'Expected trailing slash stripped');
+    assert.ok(resTailored.stdout.includes('"/.well-known/oauth-protected-resource/v2/mcp"'), 'Expected path-inserted PRM path');
+    console.log('PASS (j): --fix-snippet=<stack> with custom URL tailors canonical URI & PRM path offline');
+
+    // (k) --fix-snippet error handling (invalid stack, missing stack, conflicting output flags)
+    const resBadStack = await runCli(['--fix-snippet', 'django']);
+    assert.equal(resBadStack.status, 1, 'Expected exit 1 for unsupported stack');
+    assert.ok(resBadStack.stderr.includes('Invalid --fix-snippet stack'));
+
+    const resMissingStack = await runCli(['--fix-snippet']);
+    assert.equal(resMissingStack.status, 1, 'Expected exit 1 for missing stack');
+    assert.ok(resMissingStack.stderr.includes('Missing value for --fix-snippet'));
+
+    const resConflict = await runCli(['--fix-snippet', 'cloudflare', '--json']);
+    assert.equal(resConflict.status, 1, 'Expected exit 1 when combining --fix-snippet with --json');
+    assert.ok(resConflict.stderr.includes('cannot be combined'));
+    console.log('PASS (k): --fix-snippet invalid/missing stack & conflicting flag guards');
 
     console.log('\nAll self-tests passed.');
   } finally {

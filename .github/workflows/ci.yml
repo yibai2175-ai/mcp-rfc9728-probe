@@ -35,4 +35,7 @@ jobs:
           set -euo pipefail
           node bin/mcp-rfc9728-probe.mjs --version
           node bin/mcp-rfc9728-probe.mjs --help > /dev/null
+          node bin/mcp-rfc9728-probe.mjs --fix-snippet express | grep -q 'Access-Control-Expose-Headers'
+          node bin/mcp-rfc9728-probe.mjs --fix-snippet cloudflare | grep -q '308'
+          node bin/mcp-rfc9728-probe.mjs --fix-snippet fastapi | grep -q 'protected-resource-metadata'
           echo "All CLI smoke checks passed."
