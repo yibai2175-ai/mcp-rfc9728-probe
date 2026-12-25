@@ -1,6 +1,6 @@
 # mcp-rfc9728-probe
 
-**Zero-dependency Node 22 CLI & GitHub Action that probes any remote Streamable HTTP MCP server across 10 RFC 9728, OAuth 2.1 (PKCE `S256`), CORS, and JSON-RPC compliance checks — plus 2 additive advisory checks (`HTTPS_DOWNGRADE_REDIRECT`, `BROWSER_ORIGIN_BLOCKED`) motivated by 36 live Dec 2026 MCP server probes.**
+**Zero-dependency Node 22 CLI & GitHub Action that probes any remote Streamable HTTP MCP server across 10 RFC 9728, OAuth 2.1 (PKCE `S256`), CORS, and JSON-RPC compliance checks — plus 3 additive advisory checks (`HTTPS_DOWNGRADE_REDIRECT`, `BROWSER_ORIGIN_BLOCKED`, `SSRF_METADATA_TARGET`) motivated by 36 live Dec 2026 MCP server probes.**
 
 Built for teams shipping remote MCP servers to **Claude**, **ChatGPT**, and **Cursor** who want fast CI verification before submission—without pulling in a single npm dependency.
 
@@ -207,14 +207,15 @@ jobs:
 
 > **Note on auth modes:** When running without `--token` on a properly protected OAuth server, checks #7–#9 report `SKIP` (because the `401` auth gate blocks unauthenticated RPC calls) and the CLI exits `0` when checks #1–#6 and #10 pass (`7/7`). Pass `--token <bearer>` (or `MCP_PROBE_TOKEN`) for the full `10/10` verification.
 
-### 2 Additive Advisory Checks (Non-Breaking)
+### 3 Additive Advisory Checks (Non-Breaking)
 
-Motivated by **36 live Dec 2026 MCP server probes**, `runProbe()` also emits two additive advisory checks in `report.advisoryChecks` (with any `FAIL` warning findings duplicated in `report.warnings`, and rendered under `Advisory Warnings` in text/Markdown reports only when triggered). Existing `checks` (`1–10`), `summary` (`7/7` / `10/10`, `total: 10`), CLI flags, and exit codes remain 100% backward-compatible.
+Motivated by **36 live Dec 2026 MCP server probes**, `runProbe()` also emits three additive advisory checks in `report.advisoryChecks` (with any `FAIL` warning findings duplicated in `report.warnings`, and rendered under `Advisory Warnings` in text/Markdown reports only when triggered). Existing `checks` (`1–10`), `summary` (`7/7` / `10/10`, `total: 10`), CLI flags, and exit codes remain 100% backward-compatible. The canonical `classifyBlockedSsrfHost` helper is exported from `lib/probe.mjs`.
 
 | Advisory ID | Severity | What It Detects |
 |---|---|---|
 | `HTTPS_DOWNGRADE_REDIRECT` | `warning` | Probing an `https://` endpoint's trailing-slash variant (`/mcp/`) returns `301`/`302`/`303`/`307`/`308` with a `Location:` header starting with `http://` (catching Uvicorn/Render/FastAPI reverse-proxy plaintext downgrades when forwarded proto headers are ignored). |
 | `BROWSER_ORIGIN_BLOCKED` | `warning` | Unauthenticated no-Origin `POST` returns `200`/`204`/`401`, while the same `POST` with `Origin: https://claude.ai` (or `--origin`) returns `403` (catching strict CORS/Origin allowlists that block web MCP clients). |
+| `SSRF_METADATA_TARGET` | `warning` | `WWW-Authenticate` `resource_metadata`, `PRM.resource`, or `PRM.authorization_servers[]` points to a blocked non-loopback SSRF target (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` IMDS, `metadata.google.internal`, `metadata.goog`, `instance-data`, RFC 6598 CGNAT `100.64.0.0/10`, hex/dotted `::ffff:0:0/96` mapped private/IMDS/loopback, private RFC 6052 NAT64 `64:ff9b::/96`, IPv6 ULA `fc00::/7`, link-local `fe80::/10`, `0.0.0.0/8`, `::`). Outgoing metadata fetches to blocked targets are skipped before sending HTTP requests; explicit dev loopback (`localhost`, `127.0.0.1`, `[::1]`, `*.localhost`) and public hosts (e.g. `100.63.255.254`, `[64:ff9b::101:101]`) are spared. |
 
 ---
 

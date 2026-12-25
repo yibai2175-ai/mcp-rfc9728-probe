@@ -22,6 +22,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   ADVISORY_CHECK_IDS,
+  classifyBlockedSsrfHost,
+  evaluateSsrfMetadataTarget,
   evaluateHttpsDowngradeRedirect,
   evaluateBrowserOriginBlocked,
   runProbe,
@@ -597,7 +599,11 @@ async function runTests() {
     console.log('PASS (k): --fix-snippet invalid/missing stack & conflicting flag guards');
 
     // (l) Additive advisory check: HTTPS_DOWNGRADE_REDIRECT (helper + end-to-end https:// stub)
-    assert.deepEqual(ADVISORY_CHECK_IDS, ['HTTPS_DOWNGRADE_REDIRECT', 'BROWSER_ORIGIN_BLOCKED']);
+    assert.deepEqual(ADVISORY_CHECK_IDS, [
+      'HTTPS_DOWNGRADE_REDIRECT',
+      'BROWSER_ORIGIN_BLOCKED',
+      'SSRF_METADATA_TARGET',
+    ]);
     for (const status of [301, 302, 303, 307, 308]) {
       const hit = evaluateHttpsDowngradeRedirect({
         targetProtocol: 'https:',
@@ -838,6 +844,282 @@ async function runTests() {
       await close(strictOriginServer);
     }
     console.log('PASS (m): BROWSER_ORIGIN_BLOCKED catches Origin 403 rejections while preserving 7/7 canonical scoring');
+
+    // (n) classifyBlockedSsrfHost: RFC 1918 private & 0.0.0.0/8
+    for (const host of ['10.0.0.1', '10.255.255.254', '172.16.0.1', '172.31.255.254', '192.168.0.1', '192.168.1.50']) {
+      assert.equal(classifyBlockedSsrfHost(host), 'rfc1918-private', `Expected rfc1918-private for ${host}`);
+    }
+    assert.equal(classifyBlockedSsrfHost('0.0.0.0'), 'unspecified-ipv4');
+    assert.equal(classifyBlockedSsrfHost('0.10.20.30'), 'unspecified-ipv4');
+    assert.equal(classifyBlockedSsrfHost('172.15.255.254'), null);
+    assert.equal(classifyBlockedSsrfHost('172.32.0.1'), null);
+    console.log('PASS (n): classifyBlockedSsrfHost blocks RFC 1918 & 0.0.0.0/8 and spares adjacent public IPv4');
+
+    // (o) classifyBlockedSsrfHost: 169.254.0.0/16 IMDS & cloud metadata hostnames + encoded IPv4
+    for (const host of ['169.254.169.254', '169.254.0.1', '169.254.170.2', '2852039166', '0xa9fea9fe', '0251.0376.0251.0376']) {
+      assert.equal(classifyBlockedSsrfHost(host), 'imds-link-local', `Expected imds-link-local for ${host}`);
+    }
+    for (const host of [
+      'metadata.google.internal',
+      'METADATA.GOOGLE.INTERNAL.',
+      'sub.metadata.google.internal',
+      'metadata.goog',
+      'instance-data',
+      'instance-data.ec2.internal',
+      'http://metadata.google.internal/computeMetadata/v1/',
+    ]) {
+      assert.equal(classifyBlockedSsrfHost(host), 'cloud-metadata-host', `Expected cloud-metadata-host for ${host}`);
+    }
+    console.log('PASS (o): classifyBlockedSsrfHost blocks 169.254.0.0/16 IMDS, metadata hostnames & encoded IPv4');
+
+    // (p) classifyBlockedSsrfHost: RFC 6598 CGNAT 100.64.0.0/10
+    for (const host of ['100.64.0.0', '100.64.0.1', '100.100.100.200', '100.127.255.254']) {
+      assert.equal(classifyBlockedSsrfHost(host), 'cgnat-rfc6598', `Expected cgnat-rfc6598 for ${host}`);
+    }
+    assert.equal(classifyBlockedSsrfHost('100.63.255.254'), null);
+    assert.equal(classifyBlockedSsrfHost('100.128.0.0'), null);
+    console.log('PASS (p): classifyBlockedSsrfHost blocks RFC 6598 CGNAT 100.64.0.0/10 and spares 100.63.255.254');
+
+    // (q) classifyBlockedSsrfHost: Node 22 hex & dotted IPv4-mapped IPv6 ::ffff:0:0/96
+    assert.equal(classifyBlockedSsrfHost('[::ffff:a9fe:a9fe]'), 'ipv4-mapped-ipv6:imds-link-local');
+    assert.equal(classifyBlockedSsrfHost('::ffff:169.254.169.254'), 'ipv4-mapped-ipv6:imds-link-local');
+    assert.equal(classifyBlockedSsrfHost('[::ffff:a00:1]'), 'ipv4-mapped-ipv6:rfc1918-private');
+    assert.equal(classifyBlockedSsrfHost('::ffff:10.0.0.1'), 'ipv4-mapped-ipv6:rfc1918-private');
+    assert.equal(classifyBlockedSsrfHost('[::ffff:6440:1]'), 'ipv4-mapped-ipv6:cgnat-rfc6598');
+    assert.equal(classifyBlockedSsrfHost('[::ffff:7f00:1]'), 'ipv4-mapped-ipv6:loopback-bypass');
+    assert.equal(classifyBlockedSsrfHost('::ffff:127.0.0.1'), 'ipv4-mapped-ipv6:loopback-bypass');
+    assert.equal(classifyBlockedSsrfHost('[::ffff:0:0]'), 'ipv4-mapped-ipv6:unspecified-ipv4');
+    assert.equal(classifyBlockedSsrfHost('[::ffff:101:101]'), null);
+    assert.equal(classifyBlockedSsrfHost('::ffff:1.1.1.1'), null);
+    console.log('PASS (q): classifyBlockedSsrfHost blocks hex & dotted ::ffff:0:0/96 private/IMDS/loopback bypasses');
+
+    // (r) classifyBlockedSsrfHost: RFC 6052 NAT64 64:ff9b::/96
+    assert.equal(classifyBlockedSsrfHost('[64:ff9b::a9fe:a9fe]'), 'nat64-rfc6052:imds-link-local');
+    assert.equal(classifyBlockedSsrfHost('[64:ff9b::169.254.169.254]'), 'nat64-rfc6052:imds-link-local');
+    assert.equal(classifyBlockedSsrfHost('[64:ff9b::a00:1]'), 'nat64-rfc6052:rfc1918-private');
+    assert.equal(classifyBlockedSsrfHost('[64:ff9b::10.0.0.1]'), 'nat64-rfc6052:rfc1918-private');
+    assert.equal(classifyBlockedSsrfHost('[64:ff9b::6440:1]'), 'nat64-rfc6052:cgnat-rfc6598');
+    assert.equal(classifyBlockedSsrfHost('[64:ff9b::7f00:1]'), 'nat64-rfc6052:loopback-bypass');
+    assert.equal(classifyBlockedSsrfHost('[64:ff9b::101:101]'), null);
+    assert.equal(classifyBlockedSsrfHost('[64:ff9b::1.1.1.1]'), null);
+    console.log('PASS (r): classifyBlockedSsrfHost blocks private NAT64 64:ff9b::/96 and spares [64:ff9b::101:101]');
+
+    // (s) classifyBlockedSsrfHost: IPv6 ULA fc00::/7, link-local fe80::/10 (incl. zone ID), and ::
+    assert.equal(classifyBlockedSsrfHost('[::]'), 'unspecified-ipv6');
+    assert.equal(classifyBlockedSsrfHost('::'), 'unspecified-ipv6');
+    assert.equal(classifyBlockedSsrfHost('0:0:0:0:0:0:0:0'), 'unspecified-ipv6');
+    assert.equal(classifyBlockedSsrfHost('[fc00::1]'), 'ipv6-ula');
+    assert.equal(classifyBlockedSsrfHost('[fd12:3456:789a::1]'), 'ipv6-ula');
+    assert.equal(classifyBlockedSsrfHost('[fe80::1]'), 'ipv6-link-local');
+    assert.equal(classifyBlockedSsrfHost('fe80::1%eth0'), 'ipv6-link-local');
+    assert.equal(classifyBlockedSsrfHost('[febf::1]'), 'ipv6-link-local');
+    assert.equal(classifyBlockedSsrfHost('[fec0::1]'), null);
+    assert.equal(classifyBlockedSsrfHost('[2001:db8::1]'), null);
+    console.log('PASS (s): classifyBlockedSsrfHost blocks IPv6 ULA, link-local (with zone ID) & ::');
+
+    // (t) classifyBlockedSsrfHost: explicitly spares dev loopback & public hosts
+    for (const allowed of [
+      'localhost',
+      'dev.localhost',
+      'api.sub.localhost.',
+      '127.0.0.1',
+      'http://127.0.0.1:8080/mcp',
+      '[::1]',
+      '::1',
+      'mcp.example.com',
+      '100.63.255.254',
+      '[64:ff9b::101:101]',
+      'https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/mcp',
+    ]) {
+      assert.equal(classifyBlockedSsrfHost(allowed), null, `Expected allowed (null) for ${allowed}`);
+    }
+    assert.equal(evaluateSsrfMetadataTarget({ findings: [], checked: true }).status, 'PASS');
+    assert.equal(evaluateSsrfMetadataTarget({ findings: [], checked: false }).status, 'SKIP');
+    console.log('PASS (t): classifyBlockedSsrfHost spares explicit dev loopback & public hosts');
+
+    // (u) Outgoing metadata fetch guard: blocked WWW-Authenticate resource_metadata & PRM fields never fetched
+    const ssrfSavedFetch = globalThis.fetch;
+    try {
+      let blockedFetchCount = 0;
+      const blockedHosts = new Set([
+        '169.254.169.254',
+        '10.0.0.5',
+        'metadata.google.internal',
+        '[64:ff9b::a9fe:a9fe]',
+        '[fc00::1]',
+      ]);
+
+      // Case u1: WWW-Authenticate resource_metadata points to IMDS 169.254.169.254
+      globalThis.fetch = async (url, init = {}) => {
+        const u = new URL(String(url));
+        const method = (init.method || 'GET').toUpperCase();
+        if (blockedHosts.has(u.hostname.toLowerCase())) {
+          blockedFetchCount += 1;
+          throw new Error(`SSRF LEAK: attempted outbound fetch to ${url}`);
+        }
+        if (u.pathname === '/mcp/' && method === 'POST') {
+          return new Response(null, { status: 404 });
+        }
+        if (u.pathname === '/mcp' && method === 'OPTIONS') {
+          return new Response(null, {
+            status: 204,
+            headers: {
+              'access-control-allow-origin': 'https://claude.ai',
+              'access-control-allow-methods': 'POST, OPTIONS',
+              'access-control-allow-headers': 'Authorization, Content-Type',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        if (u.pathname === '/mcp' && method === 'POST') {
+          return new Response(JSON.stringify({ error: 'unauthorized' }), {
+            status: 401,
+            headers: {
+              'content-type': 'application/json',
+              'www-authenticate': 'Bearer resource_metadata="https://169.254.169.254/latest/meta-data/"',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      };
+
+      const rmSsrfReport = await runProbe('https://evil-rm.example.com/mcp');
+      assert.equal(blockedFetchCount, 0, 'Outbound fetch to blocked IMDS resource_metadata must be skipped');
+      assert.equal(rmSsrfReport.summary.total, 10, 'Canonical 10-check total must remain unchanged');
+      const rmSsrfWarn = rmSsrfReport.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+      assert.equal(rmSsrfWarn.status, 'FAIL');
+      assert.equal(rmSsrfWarn.severity, 'warning');
+      assert.equal(rmSsrfWarn.evidence.fetchBlockedCount, 1);
+      assert.ok(rmSsrfReport.warnings.some((w) => w.id === 'SSRF_METADATA_TARGET'));
+      assert.ok(formatTextReport(rmSsrfReport).includes('SSRF_METADATA_TARGET'));
+      assert.ok(formatMarkdownReport(rmSsrfReport).includes('SSRF_METADATA_TARGET'));
+
+      // Case u2: PRM.resource & PRM.authorization_servers[] point to blocked SSRF targets
+      blockedFetchCount = 0;
+      globalThis.fetch = async (url, init = {}) => {
+        const u = new URL(String(url));
+        const method = (init.method || 'GET').toUpperCase();
+        if (blockedHosts.has(u.hostname.toLowerCase())) {
+          blockedFetchCount += 1;
+          throw new Error(`SSRF LEAK: attempted outbound fetch to ${url}`);
+        }
+        if (u.pathname === '/.well-known/oauth-protected-resource/mcp') {
+          return new Response(JSON.stringify({
+            resource: 'https://metadata.google.internal/computeMetadata/v1/',
+            authorization_servers: [
+              'https://10.0.0.5/oauth',
+              'https://[64:ff9b::a9fe:a9fe]/oauth',
+              'https://[fc00::1]/oauth',
+            ],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (u.pathname === '/mcp/' && method === 'POST') {
+          return new Response(null, { status: 404 });
+        }
+        if (u.pathname === '/mcp' && method === 'OPTIONS') {
+          return new Response(null, {
+            status: 204,
+            headers: {
+              'access-control-allow-origin': 'https://claude.ai',
+              'access-control-allow-methods': 'POST, OPTIONS',
+              'access-control-allow-headers': 'Authorization, Content-Type',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        if (u.pathname === '/mcp' && method === 'POST') {
+          return new Response(JSON.stringify({ error: 'unauthorized' }), {
+            status: 401,
+            headers: {
+              'content-type': 'application/json',
+              'www-authenticate': 'Bearer resource_metadata="https://evil-prm.example.com/.well-known/oauth-protected-resource/mcp"',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      };
+
+      const prmSsrfReport = await runProbe('https://evil-prm.example.com/mcp');
+      assert.equal(blockedFetchCount, 0, 'Outbound fetches to blocked PRM authorization_servers must be skipped');
+      const prmSsrfWarn = prmSsrfReport.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+      assert.equal(prmSsrfWarn.status, 'FAIL');
+      assert.equal(prmSsrfWarn.evidence.blockedTargets.length, 4);
+      assert.equal(prmSsrfWarn.evidence.fetchBlockedCount, 3);
+      assert.ok(prmSsrfReport.warnings.some((w) => w.id === 'SSRF_METADATA_TARGET'));
+    } finally {
+      globalThis.fetch = ssrfSavedFetch;
+    }
+    console.log('PASS (u): SSRF_METADATA_TARGET blocks outbound metadata fetches (fetchCount === 0) for IMDS, RFC1918, NAT64 & ULA');
+
+    // (v) Public NAT64/CGNAT-adjacent, loopback dev, and public-mcp sparing checks
+    const spareSavedFetch = globalThis.fetch;
+    try {
+      let publicAsFetchCount = 0;
+      globalThis.fetch = async (url, init = {}) => {
+        const u = new URL(String(url));
+        const method = (init.method || 'GET').toUpperCase();
+        if (u.hostname === '[64:ff9b::101:101]' && u.pathname === '/.well-known/oauth-authorization-server') {
+          publicAsFetchCount += 1;
+          return new Response(JSON.stringify({
+            issuer: 'https://[64:ff9b::101:101]',
+            authorization_endpoint: 'https://[64:ff9b::101:101]/authorize',
+            token_endpoint: 'https://[64:ff9b::101:101]/token',
+            code_challenge_methods_supported: ['S256'],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (u.pathname === '/.well-known/oauth-protected-resource/mcp') {
+          return new Response(JSON.stringify({
+            resource: 'https://100.63.255.254/mcp',
+            authorization_servers: ['https://[64:ff9b::101:101]'],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (u.pathname === '/mcp/' && method === 'POST') {
+          return new Response(null, { status: 308, headers: { location: 'https://100.63.255.254/mcp' } });
+        }
+        if (u.pathname === '/mcp' && method === 'OPTIONS') {
+          return new Response(null, {
+            status: 204,
+            headers: {
+              'access-control-allow-origin': 'https://claude.ai',
+              'access-control-allow-methods': 'POST, OPTIONS',
+              'access-control-allow-headers': 'Authorization, Content-Type',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        if (u.pathname === '/mcp' && method === 'POST') {
+          return new Response(JSON.stringify({ error: 'unauthorized' }), {
+            status: 401,
+            headers: {
+              'content-type': 'application/json',
+              'www-authenticate': 'Bearer resource_metadata="https://100.63.255.254/.well-known/oauth-protected-resource/mcp"',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      };
+
+      const spareReport = await runProbe('https://100.63.255.254/mcp');
+      assert.equal(publicAsFetchCount, 1, 'Public NAT64 [64:ff9b::101:101] AS metadata must still be fetched');
+      assert.equal(spareReport.summary.score, '7/7');
+      assert.equal(spareReport.summary.allPassed, true);
+      assert.equal(spareReport.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET').status, 'PASS');
+      assert.equal(spareReport.warnings.length, 0);
+
+      // Verify loopback compliant server (from test b) also passed SSRF_METADATA_TARGET with 0 warnings
+      assert.equal(parsedJson.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET').status, 'PASS');
+      assert.equal(parsedJson.warnings.length, 0);
+
+      // Verify --public-mcp skips SSRF_METADATA_TARGET cleanly with 0 warnings
+      assert.equal(pubJson.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET').status, 'SKIP');
+      assert.equal(pubJson.warnings.length, 0);
+    } finally {
+      globalThis.fetch = spareSavedFetch;
+    }
+    console.log('PASS (v): Public NAT64/100.63.255.254 & loopback dev URLs fetched cleanly; --public-mcp skips with 0 warnings');
 
     console.log('\nAll self-tests passed.');
   } finally {
