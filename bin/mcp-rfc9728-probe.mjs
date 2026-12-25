@@ -39,7 +39,8 @@ Options:
   --token <bearer>        Bearer token for authenticated initialize / tools/list / -32600 checks
                           (also reads MCP_PROBE_TOKEN env var to avoid exposing secrets in argv)
   --public-mcp            Treat endpoint as intentionally public (skips OAuth 2.1 / RFC 9728 checks)
-  --allow-http-localhost  Allow http:// scheme for loopback hosts (localhost, 127.0.0.1, ::1)
+  --allow-http-localhost  Allow http:// scheme for loopback hosts (localhost, *.localhost, 127.0.0.1, ::1)
+  --allow-private         Allow private/IMDS/CGNAT/ULA/link-local/127.0.0.2 targets (never allows non-http(s) or @)
   --timeout <ms>          Per-request timeout in milliseconds (default: ${DEFAULT_TIMEOUT_MS})
   --origin <url>          Origin header for CORS preflight check (default: ${DEFAULT_ORIGIN})
   --self-test             Run built-in mock server verification suite
@@ -63,6 +64,7 @@ function parseArgs(argv) {
     token: process.env.MCP_PROBE_TOKEN || undefined,
     publicMcp: false,
     allowHttpLocalhost: false,
+    allowPrivate: false,
     selfTest: false,
     timeoutMs: DEFAULT_TIMEOUT_MS,
     origin: DEFAULT_ORIGIN,
@@ -106,6 +108,8 @@ function parseArgs(argv) {
       opts.publicMcp = true;
     } else if (arg === '--allow-http-localhost') {
       opts.allowHttpLocalhost = true;
+    } else if (arg === '--allow-private') {
+      opts.allowPrivate = true;
     } else if (arg === '--self-test') {
       opts.selfTest = true;
     } else if (arg === '--token') {
@@ -220,6 +224,7 @@ async function main() {
     token: opts.token,
     publicMcp: opts.publicMcp,
     allowHttpLocalhost: opts.allowHttpLocalhost,
+    allowPrivate: opts.allowPrivate,
     timeoutMs: opts.timeoutMs,
     origin: opts.origin,
   });

@@ -22,7 +22,9 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   ADVISORY_CHECK_IDS,
+  isLoopbackHost,
   classifyBlockedSsrfHost,
+  validateProbeTargetUrl,
   evaluateSsrfMetadataTarget,
   evaluateHttpsDowngradeRedirect,
   evaluateBrowserOriginBlocked,
@@ -1120,6 +1122,543 @@ async function runTests() {
       globalThis.fetch = spareSavedFetch;
     }
     console.log('PASS (v): Public NAT64/100.63.255.254 & loopback dev URLs fetched cleanly; --public-mcp skips with 0 warnings');
+
+    // (w) validateProbeTargetUrl always rejects non-http(s) schemes and credentialed (@) URLs even with allowPrivate: true
+    for (const badScheme of ['file:///etc/passwd', 'gopher://127.0.0.1:6379/', 'ftp://example.com/mcp', 'javascript:alert(1)']) {
+      assert.throws(() => validateProbeTargetUrl(badScheme), /Blocked unsafe URL scheme/);
+      assert.throws(() => validateProbeTargetUrl(badScheme, { allowPrivate: true }), /Blocked unsafe URL scheme/);
+    }
+    for (const credUrl of ['https://user:pass@mcp.example.com/mcp', 'http://token@10.0.0.1/mcp', 'https://a@b@mcp.example.com/mcp']) {
+      assert.throws(() => validateProbeTargetUrl(credUrl), /userinfo \(@\)/);
+      assert.throws(() => validateProbeTargetUrl(credUrl, { allowPrivate: true }), /userinfo \(@\)/);
+    }
+    assert.throws(() => validateProbeTargetUrl(''), /required/);
+    console.log('PASS (w): validateProbeTargetUrl always rejects non-http(s) schemes & userinfo (@) even with allowPrivate: true');
+
+    // Helper for verifying pre-flight SSRF blocks guarantee fetchCount === 0
+    const assertPreflightBlocked = async (urls, expectedReasonPart, label) => {
+      const saved = globalThis.fetch;
+      let fetchCount = 0;
+      globalThis.fetch = async (url) => {
+        fetchCount += 1;
+        throw new Error(`SSRF LEAK (${label}): dialed ${url}`);
+      };
+      try {
+        for (const target of urls) {
+          const report = await runProbe(target);
+          assert.equal(fetchCount, 0, `${label}: expected fetchCount === 0 for ${target}`);
+          assert.equal(report.summary.allPassed, false, `${label}: expected allPassed=false for ${target}`);
+          assert.equal(report.summary.total, 10, `${label}: expected 10 total checks for ${target}`);
+          assert.equal(report.checks[0].status, 'FAIL', `${label}: expected Check 1 FAIL for ${target}`);
+          assert.ok(report.checks[0].detail.includes(expectedReasonPart), `${label}: expected "${expectedReasonPart}" in Check 1 detail for ${target}, got: ${report.checks[0].detail}`);
+          assert.ok(report.checks[0].detail.includes('--allow-private'), `${label}: expected --allow-private hint for ${target}`);
+          assert.equal(report.checks.slice(1).every((c) => c.status === 'SKIP'), true, `${label}: expected checks 2-10 SKIP for ${target}`);
+          const ssrfWarn = report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+          assert.equal(ssrfWarn.status, 'FAIL', `${label}: expected SSRF_METADATA_TARGET FAIL for ${target}`);
+          assert.equal(ssrfWarn.evidence.fetchBlockedCount, 1, `${label}: expected fetchBlockedCount=1 for ${target}`);
+        }
+      } finally {
+        globalThis.fetch = saved;
+      }
+    };
+
+    // (x) Pre-flight blocks IMDS 169.254.169.254 & encoded forms with fetchCount === 0
+    await assertPreflightBlocked(
+      ['http://169.254.169.254/latest/meta-data/', 'https://169.254.169.254/mcp', 'http://2852039166/mcp', 'http://0xa9fea9fe/mcp'],
+      'imds-link-local',
+      'IMDS',
+    );
+    console.log('PASS (x): Pre-flight egress guard blocks IMDS 169.254.169.254 & encoded forms (fetchCount === 0)');
+
+    // (y) Pre-flight blocks cloud metadata hostnames with fetchCount === 0
+    await assertPreflightBlocked(
+      [
+        'https://metadata.google.internal/computeMetadata/v1/',
+        'http://metadata.goog/mcp',
+        'http://instance-data/latest/meta-data/',
+        'https://instance-data.ec2.internal/mcp',
+        'https://sub.metadata.google.internal/mcp',
+      ],
+      'cloud-metadata-host',
+      'cloud-metadata',
+    );
+    console.log('PASS (y): Pre-flight egress guard blocks cloud metadata hostnames (fetchCount === 0)');
+
+    // (z) Pre-flight blocks RFC 1918 & octal 012.0.0.1 with fetchCount === 0
+    await assertPreflightBlocked(
+      ['https://10.0.0.1/mcp', 'https://172.16.0.1/mcp', 'https://192.168.1.50/mcp', 'https://012.0.0.1/mcp'],
+      'rfc1918-private',
+      'RFC1918',
+    );
+    console.log('PASS (z): Pre-flight egress guard blocks RFC 1918 & octal 012.0.0.1 (fetchCount === 0)');
+
+    // (aa) Pre-flight blocks CGNAT 100.64.0.0/10 with fetchCount === 0
+    await assertPreflightBlocked(
+      ['https://100.64.0.1/mcp', 'https://100.100.100.200/mcp', 'https://100.127.255.254/mcp'],
+      'cgnat-rfc6598',
+      'CGNAT',
+    );
+    console.log('PASS (aa): Pre-flight egress guard blocks CGNAT 100.64.0.0/10 (fetchCount === 0)');
+
+    // (ab) Pre-flight blocks 0.0.0.0/8 and :: unspecified addresses with fetchCount === 0
+    await assertPreflightBlocked(['http://0.0.0.0/mcp', 'https://0.10.20.30/mcp'], 'unspecified-ipv4', 'unspecified-v4');
+    await assertPreflightBlocked(['http://[::]/mcp', 'https://[0:0:0:0:0:0:0:0]/mcp'], 'unspecified-ipv6', 'unspecified-v6');
+    console.log('PASS (ab): Pre-flight egress guard blocks 0.0.0.0/8 & :: unspecified targets (fetchCount === 0)');
+
+    // (ac) Pre-flight blocks 127.0.0.2+ loopback aliases while sparing 127.0.0.1
+    assert.equal(classifyBlockedSsrfHost('127.0.0.2'), 'loopback-bypass');
+    assert.equal(classifyBlockedSsrfHost('127.1.2.3'), 'loopback-bypass');
+    assert.equal(classifyBlockedSsrfHost('0x7f000002'), 'loopback-bypass');
+    assert.equal(classifyBlockedSsrfHost('127.0.0.1'), null);
+    await assertPreflightBlocked(
+      ['http://127.0.0.2:8080/mcp', 'https://127.1.2.3/mcp', 'http://0x7f000002/mcp', 'https://[::ffff:127.0.0.2]/mcp'],
+      'loopback-bypass',
+      'loopback-alias',
+    );
+    console.log('PASS (ac): Pre-flight egress guard blocks 127.0.0.2+ aliases (fetchCount === 0) while sparing 127.0.0.1');
+
+    // (ad) Pre-flight blocks dotted & hex IPv4-mapped IPv6 with fetchCount === 0
+    await assertPreflightBlocked(
+      ['https://[::ffff:169.254.169.254]/mcp', 'https://[::ffff:a9fe:a9fe]/mcp', 'https://[::ffff:10.0.0.1]/mcp', 'https://[::ffff:7f00:1]/mcp'],
+      'ipv4-mapped-ipv6:',
+      'ipv4-mapped-ipv6',
+    );
+    console.log('PASS (ad): Pre-flight egress guard blocks dotted & hex IPv4-mapped IPv6 (fetchCount === 0)');
+
+    // (ae) Pre-flight blocks NAT64 64:ff9b:: private/IMDS/loopback with fetchCount === 0
+    await assertPreflightBlocked(
+      ['https://[64:ff9b::a9fe:a9fe]/mcp', 'https://[64:ff9b::169.254.169.254]/mcp', 'https://[64:ff9b::a00:1]/mcp', 'https://[64:ff9b::7f00:1]/mcp'],
+      'nat64-rfc6052:',
+      'NAT64',
+    );
+    console.log('PASS (ae): Pre-flight egress guard blocks private NAT64 64:ff9b:: targets (fetchCount === 0)');
+
+    // (af) Pre-flight blocks IPv6 ULA fc00::/7 with fetchCount === 0
+    await assertPreflightBlocked(['https://[fc00::1]/mcp', 'https://[fd12:3456:789a::1]/mcp'], 'ipv6-ula', 'IPv6-ULA');
+    console.log('PASS (af): Pre-flight egress guard blocks IPv6 ULA fc00::/7 (fetchCount === 0)');
+
+    // (ag) Pre-flight blocks IPv6 link-local fe80::/10 including zone IDs (%eth0, %25eth0) with fetchCount === 0
+    await assertPreflightBlocked(
+      ['https://[fe80::1]/mcp', 'http://[fe80::1%eth0]/mcp', 'http://[fe80::1%25eth0]/mcp'],
+      'ipv6-link-local',
+      'IPv6-link-local',
+    );
+    console.log('PASS (ag): Pre-flight egress guard blocks IPv6 link-local fe80::/10 & zone IDs (fetchCount === 0)');
+
+    // (ah) WWW-Authenticate resource_metadata with unparseable IPv6 zone ID triggers SSRF_METADATA_TARGET FAIL
+    const savedFetchAh = globalThis.fetch;
+    try {
+      let zoneDialCount = 0;
+      globalThis.fetch = async (url, init = {}) => {
+        const s = String(url);
+        if (s.includes('fe80')) {
+          zoneDialCount += 1;
+          throw new Error(`SSRF LEAK: dialed zone-ID URL ${s}`);
+        }
+        const u = new URL(s);
+        const method = (init.method || 'GET').toUpperCase();
+        if (u.pathname === '/mcp/' && method === 'POST') return new Response(null, { status: 404 });
+        if (u.pathname === '/mcp' && method === 'OPTIONS') {
+          return new Response(null, {
+            status: 204,
+            headers: {
+              'access-control-allow-origin': 'https://claude.ai',
+              'access-control-allow-methods': 'POST, OPTIONS',
+              'access-control-allow-headers': 'Authorization, Content-Type',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        if (u.pathname === '/mcp' && method === 'POST') {
+          return new Response(JSON.stringify({ error: 'unauthorized' }), {
+            status: 401,
+            headers: {
+              'content-type': 'application/json',
+              'www-authenticate': 'Bearer resource_metadata="https://[fe80::1%eth0]/.well-known/oauth-protected-resource"',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      };
+      const zoneReport = await runProbe('https://zone-rm.example.com/mcp');
+      assert.equal(zoneDialCount, 0);
+      const zoneWarn = zoneReport.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+      assert.equal(zoneWarn.status, 'FAIL');
+      assert.equal(zoneWarn.evidence.blockedTargets[0].reason, 'ipv6-link-local');
+      assert.equal(zoneWarn.evidence.fetchBlockedCount, 1);
+    } finally {
+      globalThis.fetch = savedFetchAh;
+    }
+    console.log('PASS (ah): WWW-Authenticate resource_metadata with IPv6 zone ID blocked with fetchCount === 0');
+
+    // (ai) Trailing-slash /mcp/ redirect to IMDS/metadata host is never followed and triggers SSRF_METADATA_TARGET FAIL
+    const savedFetchAi = globalThis.fetch;
+    try {
+      let blockedRedirectDials = 0;
+      for (const [redirStatus, redirLoc] of [
+        [308, 'https://169.254.169.254/latest/meta-data/'],
+        [307, 'http://metadata.google.internal/computeMetadata/v1/'],
+        [302, 'http://[fe80::1%eth0]/mcp'],
+      ]) {
+        blockedRedirectDials = 0;
+        globalThis.fetch = async (url, init = {}) => {
+          const s = String(url);
+          if (s.includes('169.254.169.254') || s.includes('metadata.google.internal') || s.includes('fe80')) {
+            blockedRedirectDials += 1;
+            throw new Error(`SSRF LEAK: followed redirect to ${s}`);
+          }
+          const u = new URL(s);
+          const method = (init.method || 'GET').toUpperCase();
+          if (u.pathname === '/mcp/' && method === 'POST') {
+            return new Response(null, { status: redirStatus, headers: { location: redirLoc } });
+          }
+          if (u.pathname === '/mcp' && method === 'OPTIONS') {
+            return new Response(null, {
+              status: 204,
+              headers: {
+                'access-control-allow-origin': 'https://claude.ai',
+                'access-control-allow-methods': 'POST, OPTIONS',
+                'access-control-allow-headers': 'Authorization, Content-Type',
+                'access-control-expose-headers': 'Mcp-Session-Id',
+              },
+            });
+          }
+          if (u.pathname === '/mcp' && method === 'POST') {
+            return new Response(JSON.stringify({ error: 'unauthorized' }), {
+              status: 401,
+              headers: {
+                'content-type': 'application/json',
+                'www-authenticate': 'Bearer resource_metadata="https://redir-slash.example.com/.well-known/oauth-protected-resource/mcp"',
+                'access-control-expose-headers': 'Mcp-Session-Id',
+              },
+            });
+          }
+          return new Response('Not found', { status: 404 });
+        };
+        const r = await runProbe('https://redir-slash.example.com/mcp');
+        assert.equal(blockedRedirectDials, 0);
+        assert.equal(r.checks.find((c) => c.id === 'trailing-slash-safety').status, 'FAIL');
+        const w = r.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+        assert.equal(w.status, 'FAIL');
+        assert.ok(w.evidence.blockedTargets.some((t) => t.field === 'trailing-slash.Location' && t.fetchSkipped));
+      }
+    } finally {
+      globalThis.fetch = savedFetchAi;
+    }
+    console.log('PASS (ai): Trailing-slash 308/307/302 redirect to IMDS/metadata/link-local blocked (fetchCount === 0)');
+
+    // (aj) PRM 302 redirect to RFC 1918 / NAT64 is never followed and triggers SSRF_METADATA_TARGET FAIL
+    const savedFetchAj = globalThis.fetch;
+    try {
+      let prmRedirDials = 0;
+      globalThis.fetch = async (url, init = {}) => {
+        const s = String(url);
+        if (s.includes('10.0.0.5') || s.includes('64:ff9b::a9fe:a9fe')) {
+          prmRedirDials += 1;
+          throw new Error(`SSRF LEAK: followed PRM redirect to ${s}`);
+        }
+        const u = new URL(s);
+        const method = (init.method || 'GET').toUpperCase();
+        if (u.pathname === '/.well-known/oauth-protected-resource/mcp') {
+          return new Response(null, { status: 302, headers: { location: 'https://[64:ff9b::a9fe:a9fe]/prm.json' } });
+        }
+        if (u.pathname === '/mcp/' && method === 'POST') return new Response(null, { status: 404 });
+        if (u.pathname === '/mcp' && method === 'OPTIONS') {
+          return new Response(null, {
+            status: 204,
+            headers: {
+              'access-control-allow-origin': 'https://claude.ai',
+              'access-control-allow-methods': 'POST, OPTIONS',
+              'access-control-allow-headers': 'Authorization, Content-Type',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        if (u.pathname === '/mcp' && method === 'POST') {
+          return new Response(JSON.stringify({ error: 'unauthorized' }), {
+            status: 401,
+            headers: {
+              'content-type': 'application/json',
+              'www-authenticate': 'Bearer resource_metadata="https://redir-prm.example.com/.well-known/oauth-protected-resource/mcp"',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      };
+      const prmRedirReport = await runProbe('https://redir-prm.example.com/mcp');
+      assert.equal(prmRedirDials, 0);
+      assert.equal(prmRedirReport.checks.find((c) => c.id === 'protected-resource-metadata').status, 'FAIL');
+      const prmRedirWarn = prmRedirReport.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+      assert.equal(prmRedirWarn.status, 'FAIL');
+      assert.ok(prmRedirWarn.evidence.blockedTargets.some((t) => t.field === 'PRM.redirect.Location' && t.reason === 'nat64-rfc6052:imds-link-local'));
+    } finally {
+      globalThis.fetch = savedFetchAj;
+    }
+    console.log('PASS (aj): PRM 302 redirect to NAT64 IMDS blocked (fetchCount === 0) with SSRF_METADATA_TARGET FAIL');
+
+    // (ak) AS metadata 307 redirect to IMDS is never followed and triggers SSRF_METADATA_TARGET FAIL
+    const savedFetchAk = globalThis.fetch;
+    try {
+      let asRedirDials = 0;
+      globalThis.fetch = async (url, init = {}) => {
+        const s = String(url);
+        if (s.includes('169.254.169.254')) {
+          asRedirDials += 1;
+          throw new Error(`SSRF LEAK: followed AS redirect to ${s}`);
+        }
+        const u = new URL(s);
+        const method = (init.method || 'GET').toUpperCase();
+        if (u.pathname === '/.well-known/oauth-protected-resource/mcp') {
+          return new Response(JSON.stringify({
+            resource: 'https://redir-as.example.com/mcp',
+            authorization_servers: ['https://redir-as.example.com'],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (u.pathname.includes('oauth-authorization-server') || u.pathname.includes('openid-configuration')) {
+          return new Response(null, { status: 307, headers: { location: 'http://169.254.169.254/latest/meta-data/' } });
+        }
+        if (u.pathname === '/mcp/' && method === 'POST') return new Response(null, { status: 404 });
+        if (u.pathname === '/mcp' && method === 'OPTIONS') {
+          return new Response(null, {
+            status: 204,
+            headers: {
+              'access-control-allow-origin': 'https://claude.ai',
+              'access-control-allow-methods': 'POST, OPTIONS',
+              'access-control-allow-headers': 'Authorization, Content-Type',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        if (u.pathname === '/mcp' && method === 'POST') {
+          return new Response(JSON.stringify({ error: 'unauthorized' }), {
+            status: 401,
+            headers: {
+              'content-type': 'application/json',
+              'www-authenticate': 'Bearer resource_metadata="https://redir-as.example.com/.well-known/oauth-protected-resource/mcp"',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      };
+      const asRedirReport = await runProbe('https://redir-as.example.com/mcp');
+      assert.equal(asRedirDials, 0);
+      assert.equal(asRedirReport.checks.find((c) => c.id === 'authorization-server-pkce-s256').status, 'FAIL');
+      const asRedirWarn = asRedirReport.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+      assert.equal(asRedirWarn.status, 'FAIL');
+      assert.ok(asRedirWarn.evidence.blockedTargets.some((t) => t.field === 'AS.redirect.Location' && t.reason === 'imds-link-local'));
+    } finally {
+      globalThis.fetch = savedFetchAk;
+    }
+    console.log('PASS (ak): AS metadata 307 redirect to IMDS blocked (fetchCount === 0) with SSRF_METADATA_TARGET FAIL');
+
+    // (al) Blocked redirect Location is caught even under --public-mcp mode
+    const savedFetchAl = globalThis.fetch;
+    try {
+      let pubRedirDials = 0;
+      globalThis.fetch = async (url, init = {}) => {
+        const s = String(url);
+        if (s.includes('169.254.169.254')) {
+          pubRedirDials += 1;
+          throw new Error(`SSRF LEAK: dialed ${s}`);
+        }
+        const u = new URL(s);
+        const method = (init.method || 'GET').toUpperCase();
+        if (u.pathname === '/mcp/' && method === 'POST') {
+          return new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data/' } });
+        }
+        if (u.pathname === '/mcp' && method === 'OPTIONS') {
+          return new Response(null, {
+            status: 204,
+            headers: {
+              'access-control-allow-origin': '*',
+              'access-control-allow-methods': 'POST, OPTIONS',
+              'access-control-allow-headers': 'Content-Type, Mcp-Protocol-Version, Mcp-Session-Id',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        if (u.pathname === '/mcp' && method === 'POST') {
+          const body = JSON.parse(init.body || '{}');
+          if (body.method === 'initialize') {
+            return new Response(JSON.stringify({
+              jsonrpc: '2.0', id: body.id,
+              result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'pub-redir', version: '1.0.0' } },
+            }), { status: 200, headers: { 'content-type': 'application/json', 'access-control-expose-headers': 'Mcp-Session-Id' } });
+          }
+          if (body.method === 'tools/list') {
+            return new Response(JSON.stringify({
+              jsonrpc: '2.0', id: body.id,
+              result: { tools: [{ name: 'ok', description: 'ok', inputSchema: { type: 'object', properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } }] },
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          if (body.method === 'notifications/initialized') return new Response(null, { status: 202 });
+          return new Response(JSON.stringify({ jsonrpc: '2.0', error: { code: -32600, message: 'Invalid Request' }, id: null }), { status: 400, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response('Not found', { status: 404 });
+      };
+      const pubRedirReport = await runProbe('https://pub-redir.example.com/mcp', { publicMcp: true });
+      assert.equal(pubRedirDials, 0);
+      assert.equal(pubRedirReport.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET').status, 'FAIL');
+    } finally {
+      globalThis.fetch = savedFetchAl;
+    }
+    console.log('PASS (al): Blocked redirect Location caught even under --public-mcp mode (fetchCount === 0)');
+
+    // (am) allowPrivate: true permits runProbe() to dial private RFC 1918 target and skips SSRF_METADATA_TARGET
+    const savedFetchAm = globalThis.fetch;
+    try {
+      let privateFetchCount = 0;
+      globalThis.fetch = async (url, init = {}) => {
+        privateFetchCount += 1;
+        const u = new URL(String(url));
+        const method = (init.method || 'GET').toUpperCase();
+        if (u.pathname === '/.well-known/oauth-protected-resource/mcp') {
+          return new Response(JSON.stringify({
+            resource: 'https://10.0.0.5/mcp',
+            authorization_servers: ['https://10.0.0.5'],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (u.pathname === '/.well-known/oauth-authorization-server') {
+          return new Response(JSON.stringify({
+            issuer: 'https://10.0.0.5',
+            authorization_endpoint: 'https://10.0.0.5/oauth/authorize',
+            token_endpoint: 'https://10.0.0.5/oauth/token',
+            code_challenge_methods_supported: ['S256'],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (u.pathname === '/mcp/' && method === 'POST') return new Response(null, { status: 404 });
+        if (u.pathname === '/mcp' && method === 'OPTIONS') {
+          return new Response(null, {
+            status: 204,
+            headers: {
+              'access-control-allow-origin': 'https://claude.ai',
+              'access-control-allow-methods': 'POST, OPTIONS',
+              'access-control-allow-headers': 'Authorization, Content-Type',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        if (u.pathname === '/mcp' && method === 'POST') {
+          return new Response(JSON.stringify({ error: 'unauthorized' }), {
+            status: 401,
+            headers: {
+              'content-type': 'application/json',
+              'www-authenticate': 'Bearer resource_metadata="https://10.0.0.5/.well-known/oauth-protected-resource/mcp"',
+              'access-control-expose-headers': 'Mcp-Session-Id',
+            },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      };
+      const privReport = await runProbe('https://10.0.0.5/mcp', { allowPrivate: true });
+      assert.ok(privateFetchCount >= 4, `Expected allowPrivate to dial private host, got ${privateFetchCount}`);
+      assert.equal(privReport.summary.score, '7/7');
+      assert.equal(privReport.summary.allPassed, true);
+      const privSsrf = privReport.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+      assert.equal(privSsrf.status, 'SKIP');
+      assert.ok(privSsrf.detail.includes('--allow-private'));
+    } finally {
+      globalThis.fetch = savedFetchAm;
+    }
+    console.log('PASS (am): allowPrivate: true opts into probing RFC 1918 target (7/7 PASS, SSRF_METADATA_TARGET SKIP)');
+
+    // (an) CLI --help documents --allow-private and CLI blocks IMDS with exit code 1 + SSRF_METADATA_TARGET FAIL
+    const resHelp = await runCli(['--help']);
+    assert.equal(resHelp.status, 0);
+    assert.ok(resHelp.stdout.includes('--allow-private'));
+    const resImdsCli = await runCli(['http://169.254.169.254/latest/meta-data/', '--json']);
+    assert.equal(resImdsCli.status, 1);
+    const imdsCliJson = JSON.parse(resImdsCli.stdout);
+    assert.equal(imdsCliJson.summary.allPassed, false);
+    assert.equal(imdsCliJson.checks[0].status, 'FAIL');
+    assert.ok(imdsCliJson.checks[0].detail.includes('imds-link-local'));
+    assert.equal(imdsCliJson.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET').status, 'FAIL');
+    const res1272Cli = await runCli(['http://127.0.0.2:8080/mcp', '--allow-http-localhost', '--json']);
+    assert.equal(res1272Cli.status, 1);
+    assert.ok(JSON.parse(res1272Cli.stdout).checks[0].detail.includes('loopback-bypass'));
+    const resAllowPrivCli = await runCli([compliantUrl, '--allow-http-localhost', '--allow-private', '--token', SECRET_TOKEN, '--json']);
+    assert.equal(resAllowPrivCli.status, 0);
+    assert.equal(JSON.parse(resAllowPrivCli.stdout).summary.score, '10/10');
+    console.log('PASS (an): CLI --allow-private accepted & documented; default CLI blocks IMDS & 127.0.0.2 (exit 1)');
+
+    // (ao) Explicit dev loopback sparing: localhost, *.localhost, 127.0.0.1, [::1]
+    assert.equal(isLoopbackHost('localhost'), true);
+    assert.equal(isLoopbackHost('dev.localhost'), true);
+    assert.equal(isLoopbackHost('api.sub.localhost.'), true);
+    assert.equal(isLoopbackHost('127.0.0.1'), true);
+    assert.equal(isLoopbackHost('[::1]'), true);
+    assert.equal(isLoopbackHost('127.0.0.2'), false);
+    assert.equal(classifyBlockedSsrfHost('http://dev.localhost:3000/mcp'), null);
+    assert.equal(classifyBlockedSsrfHost('http://[::1]:3000/mcp'), null);
+    const savedFetchAo = globalThis.fetch;
+    try {
+      for (const loopBase of ['http://localhost:3000', 'http://dev.localhost:3000', 'http://[::1]:3000']) {
+        let loopDialCount = 0;
+        globalThis.fetch = async (url, init = {}) => {
+          loopDialCount += 1;
+          const u = new URL(String(url));
+          const method = (init.method || 'GET').toUpperCase();
+          if (u.pathname === '/.well-known/oauth-protected-resource/mcp') {
+            return new Response(JSON.stringify({
+              resource: `${loopBase}/mcp`,
+              authorization_servers: [loopBase],
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          if (u.pathname === '/.well-known/oauth-authorization-server') {
+            return new Response(JSON.stringify({
+              issuer: loopBase,
+              authorization_endpoint: `${loopBase}/oauth/authorize`,
+              token_endpoint: `${loopBase}/oauth/token`,
+              code_challenge_methods_supported: ['S256'],
+            }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          if (u.pathname === '/mcp/' && method === 'POST') return new Response(null, { status: 404 });
+          if (u.pathname === '/mcp' && method === 'OPTIONS') {
+            return new Response(null, {
+              status: 204,
+              headers: {
+                'access-control-allow-origin': 'https://claude.ai',
+                'access-control-allow-methods': 'POST, OPTIONS',
+                'access-control-allow-headers': 'Authorization, Content-Type',
+                'access-control-expose-headers': 'Mcp-Session-Id',
+              },
+            });
+          }
+          if (u.pathname === '/mcp' && method === 'POST') {
+            return new Response(JSON.stringify({ error: 'unauthorized' }), {
+              status: 401,
+              headers: {
+                'content-type': 'application/json',
+                'www-authenticate': `Bearer resource_metadata="${loopBase}/.well-known/oauth-protected-resource/mcp"`,
+                'access-control-expose-headers': 'Mcp-Session-Id',
+              },
+            });
+          }
+          return new Response('Not found', { status: 404 });
+        };
+        const loopReport = await runProbe(`${loopBase}/mcp`, { allowHttpLocalhost: true });
+        assert.ok(loopDialCount >= 4, `Expected ${loopBase} to be spared and dialed`);
+        assert.equal(loopReport.summary.allPassed, true, `Expected ${loopBase} to pass 7/7`);
+        assert.equal(loopReport.summary.score, '7/7');
+        assert.equal(loopReport.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET').status, 'PASS');
+      }
+    } finally {
+      globalThis.fetch = savedFetchAo;
+    }
+    const v6LoopUrl = validateProbeTargetUrl('http://[::1]:8080/mcp');
+    assert.equal(v6LoopUrl.hostname, '[::1]');
+    console.log('PASS (ao): Explicit dev loopback (localhost, *.localhost, 127.0.0.1, [::1]) spared');
+
+    // (ap) Token redaction preserved on SSRF-blocked target reports (text, JSON, Markdown)
+    const blockedSecretReport = await runProbe(`https://169.254.169.254/mcp?tok=${SECRET_TOKEN}`, { token: SECRET_TOKEN });
+    assert.equal(blockedSecretReport.summary.allPassed, false);
+    assert.ok(!formatTextReport(blockedSecretReport).includes(SECRET_TOKEN));
+    assert.ok(!JSON.stringify(blockedSecretReport).includes(SECRET_TOKEN));
+    assert.ok(!formatMarkdownReport(blockedSecretReport).includes(SECRET_TOKEN));
+    console.log('PASS (ap): Secret token redacted from text, JSON & Markdown on SSRF-blocked targets');
 
     console.log('\nAll self-tests passed.');
   } finally {
