@@ -20,6 +20,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  ADVISORY_CHECK_IDS,
+  evaluateHttpsDowngradeRedirect,
+  evaluateBrowserOriginBlocked,
+  runProbe,
+  formatTextReport,
+  formatMarkdownReport,
+} from '../lib/probe.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
@@ -587,6 +595,249 @@ async function runTests() {
     assert.equal(resConflict.status, 1, 'Expected exit 1 when combining --fix-snippet with --json');
     assert.ok(resConflict.stderr.includes('cannot be combined'));
     console.log('PASS (k): --fix-snippet invalid/missing stack & conflicting flag guards');
+
+    // (l) Additive advisory check: HTTPS_DOWNGRADE_REDIRECT (helper + end-to-end https:// stub)
+    assert.deepEqual(ADVISORY_CHECK_IDS, ['HTTPS_DOWNGRADE_REDIRECT', 'BROWSER_ORIGIN_BLOCKED']);
+    for (const status of [301, 302, 303, 307, 308]) {
+      const hit = evaluateHttpsDowngradeRedirect({
+        targetProtocol: 'https:',
+        status,
+        location: 'http://api.example.com/mcp',
+        trailingSlashUrl: 'https://api.example.com/mcp/',
+        canonicalUrl: 'https://api.example.com/mcp',
+        trailingPath: '/mcp/',
+      });
+      assert.equal(hit.id, 'HTTPS_DOWNGRADE_REDIRECT');
+      assert.equal(hit.status, 'FAIL');
+      assert.equal(hit.severity, 'warning');
+      assert.ok(hit.detail.includes(`HTTP ${status}`));
+      assert.ok(hit.detail.includes('http://api.example.com/mcp'));
+      assert.ok(hit.remediation.includes('uvicorn --proxy-headers'));
+    }
+    const cleanHttpsRedirect = evaluateHttpsDowngradeRedirect({
+      targetProtocol: 'https:',
+      status: 308,
+      location: 'https://api.example.com/mcp',
+      trailingSlashUrl: 'https://api.example.com/mcp/',
+      canonicalUrl: 'https://api.example.com/mcp',
+      trailingPath: '/mcp/',
+    });
+    assert.equal(cleanHttpsRedirect.status, 'PASS');
+    const cleanRelativeRedirect = evaluateHttpsDowngradeRedirect({
+      targetProtocol: 'https:',
+      status: 308,
+      location: '/mcp',
+      trailingSlashUrl: 'https://api.example.com/mcp/',
+      canonicalUrl: 'https://api.example.com/mcp',
+      trailingPath: '/mcp/',
+    });
+    assert.equal(cleanRelativeRedirect.status, 'PASS');
+    const httpLoopbackSkip = evaluateHttpsDowngradeRedirect({
+      targetProtocol: 'http:',
+      status: 307,
+      location: 'http://127.0.0.1:8080/mcp',
+      trailingSlashUrl: 'http://127.0.0.1:8080/mcp/',
+      canonicalUrl: 'http://127.0.0.1:8080/mcp',
+      trailingPath: '/mcp/',
+    });
+    assert.equal(httpLoopbackSkip.status, 'SKIP');
+
+    // End-to-end runProbe() check with mocked globalThis.fetch for https:// downgrade vs clean 308
+    const originalFetch = globalThis.fetch;
+    const makeMockHttpsFetch = (slashStatus, slashLocation) => async (url, init = {}) => {
+      const u = new URL(String(url));
+      const method = (init.method || 'GET').toUpperCase();
+      if (u.pathname === '/.well-known/oauth-protected-resource/mcp') {
+        return new Response(JSON.stringify({
+          resource: 'https://proxy.example.com/mcp',
+          authorization_servers: ['https://proxy.example.com'],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.pathname === '/.well-known/oauth-authorization-server') {
+        return new Response(JSON.stringify({
+          issuer: 'https://proxy.example.com',
+          authorization_endpoint: 'https://proxy.example.com/oauth/authorize',
+          token_endpoint: 'https://proxy.example.com/oauth/token',
+          code_challenge_methods_supported: ['S256'],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (u.pathname === '/mcp/' && method === 'POST') {
+        return new Response(null, { status: slashStatus, headers: { location: slashLocation } });
+      }
+      if (u.pathname === '/mcp' && method === 'OPTIONS') {
+        return new Response(null, {
+          status: 204,
+          headers: {
+            'access-control-allow-origin': 'https://claude.ai',
+            'access-control-allow-methods': 'POST, OPTIONS',
+            'access-control-allow-headers': 'Authorization, Content-Type, Mcp-Protocol-Version, Mcp-Session-Id',
+            'access-control-expose-headers': 'Mcp-Session-Id',
+          },
+        });
+      }
+      if (u.pathname === '/mcp' && method === 'POST') {
+        return new Response(JSON.stringify({ error: 'unauthorized' }), {
+          status: 401,
+          headers: {
+            'content-type': 'application/json',
+            'www-authenticate': 'Bearer resource_metadata="https://proxy.example.com/.well-known/oauth-protected-resource/mcp"',
+            'access-control-expose-headers': 'Mcp-Session-Id',
+          },
+        });
+      }
+      return new Response('Not found', { status: 404 });
+    };
+
+    try {
+      globalThis.fetch = makeMockHttpsFetch(307, 'http://proxy.example.com/mcp');
+      const downReport = await runProbe('https://proxy.example.com/mcp');
+      const downCheck = downReport.advisoryChecks.find((c) => c.id === 'HTTPS_DOWNGRADE_REDIRECT');
+      assert.equal(downCheck.status, 'FAIL');
+      assert.equal(downCheck.severity, 'warning');
+      assert.ok(downReport.warnings.some((w) => w.id === 'HTTPS_DOWNGRADE_REDIRECT'));
+      assert.equal(downReport.summary.total, 10, 'Canonical 10-check total must remain unchanged');
+      assert.ok(formatTextReport(downReport).includes('Advisory Warnings:'));
+      assert.ok(formatTextReport(downReport).includes('HTTPS_DOWNGRADE_REDIRECT'));
+      assert.ok(formatMarkdownReport(downReport).includes('### Advisory Warnings'));
+      assert.ok(formatMarkdownReport(downReport).includes('HTTPS_DOWNGRADE_REDIRECT'));
+
+      globalThis.fetch = makeMockHttpsFetch(308, 'https://proxy.example.com/mcp');
+      const okReport = await runProbe('https://proxy.example.com/mcp');
+      const okCheck = okReport.advisoryChecks.find((c) => c.id === 'HTTPS_DOWNGRADE_REDIRECT');
+      assert.equal(okCheck.status, 'PASS');
+      assert.equal(okReport.warnings.length, 0);
+      assert.equal(okReport.summary.score, '7/7');
+      assert.equal(okReport.summary.allPassed, true);
+      assert.ok(!formatTextReport(okReport).includes('Advisory Warnings:'));
+      assert.ok(!formatMarkdownReport(okReport).includes('### Advisory Warnings'));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    console.log('PASS (l): HTTPS_DOWNGRADE_REDIRECT catches 301/302/303/307/308 http:// downgrades and passes clean HTTPS 308');
+
+    // (m) Additive advisory check: BROWSER_ORIGIN_BLOCKED (helper + live mock server CLI)
+    for (const noOriginStatus of [200, 204, 401]) {
+      const blocked = evaluateBrowserOriginBlocked({
+        origin: 'https://claude.ai',
+        noOriginStatus,
+        originStatus: 403,
+      });
+      assert.equal(blocked.id, 'BROWSER_ORIGIN_BLOCKED');
+      assert.equal(blocked.status, 'FAIL');
+      assert.equal(blocked.severity, 'warning');
+      assert.ok(blocked.detail.includes(`HTTP ${noOriginStatus}`));
+      assert.ok(blocked.detail.includes('HTTP 403'));
+    }
+    assert.equal(
+      evaluateBrowserOriginBlocked({ origin: 'https://claude.ai', noOriginStatus: 200, originStatus: 200 }).status,
+      'PASS',
+    );
+    assert.equal(
+      evaluateBrowserOriginBlocked({ origin: 'https://claude.ai', noOriginStatus: 403, originStatus: 403 }).status,
+      'SKIP',
+    );
+
+    const strictOriginServer = http.createServer(async (req, res) => {
+      const pathname = (req.url || '/').split('?')[0];
+      if (pathname === '/mcp/') {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      if (req.method === 'OPTIONS' && pathname === '/mcp') {
+        res.writeHead(204, {
+          'access-control-allow-origin': 'https://allowed.internal',
+          'access-control-allow-methods': 'POST, OPTIONS',
+          'access-control-allow-headers': 'Content-Type, Mcp-Protocol-Version, Mcp-Session-Id',
+          'access-control-expose-headers': 'Mcp-Session-Id',
+        });
+        res.end();
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/mcp') {
+        if (req.headers.origin === 'https://claude.ai') {
+          res.writeHead(403, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'origin not allowed' }));
+          return;
+        }
+        const raw = await readBody(req);
+        const body = JSON.parse(raw);
+        if (!body || body.jsonrpc !== '2.0' || typeof body.method !== 'string') {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32600, message: 'Invalid Request' }, id: null }));
+          return;
+        }
+        if (body.method === 'notifications/initialized') {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        if (body.method === 'initialize') {
+          res.writeHead(200, {
+            'content-type': 'application/json',
+            'access-control-expose-headers': 'Mcp-Session-Id',
+          });
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              protocolVersion: '2025-03-26',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'mock-strict-origin', version: '1.0.0' },
+            },
+          }));
+          return;
+        }
+        if (body.method === 'tools/list') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: 'ping',
+                  description: 'Health check',
+                  inputSchema: { type: 'object', properties: {} },
+                  annotations: { readOnlyHint: true, destructiveHint: false },
+                },
+              ],
+            },
+          }));
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const strictPort = await listen(strictOriginServer);
+    try {
+      const strictUrl = `http://127.0.0.1:${strictPort}/mcp`;
+      const resStrictJson = await runCli([strictUrl, '--allow-http-localhost', '--public-mcp', '--json']);
+      assert.equal(resStrictJson.status, 0, `Additive warning must preserve exit 0 for 7/7 canonical score:\n${resStrictJson.stderr}`);
+      const strictJson = JSON.parse(resStrictJson.stdout);
+      assert.equal(strictJson.summary.score, '7/7');
+      assert.equal(strictJson.summary.allPassed, true);
+      const originCheck = strictJson.advisoryChecks.find((c) => c.id === 'BROWSER_ORIGIN_BLOCKED');
+      assert.equal(originCheck.status, 'FAIL');
+      assert.equal(originCheck.severity, 'warning');
+      assert.equal(originCheck.evidence.noOriginStatus, 200);
+      assert.equal(originCheck.evidence.originStatus, 403);
+      assert.ok(strictJson.warnings.some((w) => w.id === 'BROWSER_ORIGIN_BLOCKED'));
+
+      const resStrictMd = await runCli([strictUrl, '--allow-http-localhost', '--public-mcp', '--markdown']);
+      assert.equal(resStrictMd.status, 0);
+      assert.ok(resStrictMd.stdout.includes('### Advisory Warnings'));
+      assert.ok(resStrictMd.stdout.includes('BROWSER_ORIGIN_BLOCKED'));
+
+      // Confirm compliant server has clean PASS for BROWSER_ORIGIN_BLOCKED and no warnings
+      assert.equal(parsedJson.advisoryChecks.find((c) => c.id === 'BROWSER_ORIGIN_BLOCKED').status, 'PASS');
+      assert.equal(parsedJson.warnings.length, 0);
+    } finally {
+      await close(strictOriginServer);
+    }
+    console.log('PASS (m): BROWSER_ORIGIN_BLOCKED catches Origin 403 rejections while preserving 7/7 canonical scoring');
 
     console.log('\nAll self-tests passed.');
   } finally {

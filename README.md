@@ -1,6 +1,6 @@
 # mcp-rfc9728-probe
 
-**Zero-dependency Node 22 CLI & GitHub Action that probes any remote Streamable HTTP MCP server across 10 RFC 9728, OAuth 2.1 (PKCE `S256`), CORS, and JSON-RPC compliance checks.**
+**Zero-dependency Node 22 CLI & GitHub Action that probes any remote Streamable HTTP MCP server across 10 RFC 9728, OAuth 2.1 (PKCE `S256`), CORS, and JSON-RPC compliance checks — plus 2 additive advisory checks (`HTTPS_DOWNGRADE_REDIRECT`, `BROWSER_ORIGIN_BLOCKED`) motivated by 36 live Dec 2026 MCP server probes.**
 
 Built for teams shipping remote MCP servers to **Claude**, **ChatGPT**, and **Cursor** who want fast CI verification before submission—without pulling in a single npm dependency.
 
@@ -9,7 +9,7 @@ Built for teams shipping remote MCP servers to **Claude**, **ChatGPT**, and **Cu
 [![Node.js >=22](https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg)](https://nodejs.org/)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-success.svg)](./package.json)
 
-> **Quick funnel:** Run the 1-command CLI probe below → test interactively in [`/playground`](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground) (`22` live read-only tools / `44` presets + 1-click Markdown Audit Report) → optional [Pack 06 `v6.0` (`$19 w/ MCP19`)](https://yibai4.gumroad.com/l/wzhtph) or [`$149` 48h Migration Sprint](https://yibai4.gumroad.com/l/tzjabr).  
+> **Quick funnel:** Run the 1-command CLI probe below → test interactively in [`/playground`](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground) (`actionbridge-mcp v2.2.0`, `22` live read-only `/mcp` tools, `44` presets + 1-click Markdown Audit Report) or [self-audit the 22 live tools (`5,883` tok / `95/100 PASS` / `BURIED_NORMATIVE_CONSTRAINT`)](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground?tool=audit_mcp_token_budget&preset=dogfood) → optional [Pack 06 `v6.0` (`$19 w/ MCP19`)](https://yibai4.gumroad.com/l/wzhtph) or [`$149` 48h Migration Sprint](https://yibai4.gumroad.com/l/tzjabr).  
 > **More resources:** [Free RFC 9728 Metadata Generator](https://yibai2175-ai.github.io/tools/rfc9728-generator/) · [`30/30` EN/JP Browser Tools](https://yibai2175-ai.github.io/tools/) · [Glama MCP Connector](https://glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp) · [Reference Server: `mcp-oauth21-starter`](https://github.com/yibai2175-ai/mcp-oauth21-starter)
 
 ---
@@ -207,6 +207,15 @@ jobs:
 
 > **Note on auth modes:** When running without `--token` on a properly protected OAuth server, checks #7–#9 report `SKIP` (because the `401` auth gate blocks unauthenticated RPC calls) and the CLI exits `0` when checks #1–#6 and #10 pass (`7/7`). Pass `--token <bearer>` (or `MCP_PROBE_TOKEN`) for the full `10/10` verification.
 
+### 2 Additive Advisory Checks (Non-Breaking)
+
+Motivated by **36 live Dec 2026 MCP server probes**, `runProbe()` also emits two additive advisory checks in `report.advisoryChecks` (with any `FAIL` warning findings duplicated in `report.warnings`, and rendered under `Advisory Warnings` in text/Markdown reports only when triggered). Existing `checks` (`1–10`), `summary` (`7/7` / `10/10`, `total: 10`), CLI flags, and exit codes remain 100% backward-compatible.
+
+| Advisory ID | Severity | What It Detects |
+|---|---|---|
+| `HTTPS_DOWNGRADE_REDIRECT` | `warning` | Probing an `https://` endpoint's trailing-slash variant (`/mcp/`) returns `301`/`302`/`303`/`307`/`308` with a `Location:` header starting with `http://` (catching Uvicorn/Render/FastAPI reverse-proxy plaintext downgrades when forwarded proto headers are ignored). |
+| `BROWSER_ORIGIN_BLOCKED` | `warning` | Unauthenticated no-Origin `POST` returns `200`/`204`/`401`, while the same `POST` with `Origin: https://claude.ai` (or `--origin`) returns `403` (catching strict CORS/Origin allowlists that block web MCP clients). |
+
 ---
 
 ## Programmatic Usage
@@ -229,7 +238,9 @@ console.log(formatMarkdownReport(report));
 
 | Resource | What You Get |
 |----------|--------------|
-| **[Live MCP Playground (`v2.2.0`)](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground)** | ActionBridge MCP `v2.2.0` (`22` live read-only tools / `44` presets + 1-click Markdown Audit Report, 24-model `/lab v6.5`, [Glama MCP Connector](https://glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp)) |
+| **[Live MCP Playground (`v2.2.0`)](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground)** | ActionBridge MCP `v2.2.0` (`22` live read-only `/mcp` tools / `44` presets + 1-click Markdown Audit Report, `5,883` tok / `95/100 PASS` / `BURIED_NORMATIVE_CONSTRAINT`, 24-model `/lab v6.5`, [Glama MCP Connector](https://glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp)) |
+| **[Self-Audit Live 22 Tools (Dogfood)](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground?tool=audit_mcp_token_budget&preset=dogfood)** | Runs `audit_mcp_token_budget` with `BURIED_NORMATIVE_CONSTRAINT` against the live `22` tools (`5,883` tok / `95/100 PASS`, `buriedClauses: 0`) |
+| **[`mcp-token-budget-guard` (MIT)](https://github.com/yibai2175-ai/mcp-token-budget-guard)** | Offline MCP token-budget CLI including the `BURIED_NORMATIVE_CONSTRAINT` compression-survival check |
 | **[RFC 9728 Metadata & PRM Generators (#23)](https://yibai2175-ai.github.io/tools/rfc9728-prm-json-generator/)** | Copy-paste `/.well-known/oauth-protected-resource` JSON, comma-bug-free `WWW-Authenticate` & middleware snippets |
 | **[JWT `aud`/PKCE Inspector (#24)](https://yibai2175-ai.github.io/tools/mcp-jwt-aud-pkce-inspector/)** | Offline 6-point RFC 8707 JWT `aud`/`iss`/`scope`/`exp` validator & Web Crypto PKCE `S256` verifier |
 | **[`mcp-oauth21-starter` (MIT)](https://github.com/yibai2175-ai/mcp-oauth21-starter)** | Minimal open-source OAuth 2.1 + PKCE `S256` Streamable HTTP MCP starter repo |
@@ -243,7 +254,7 @@ console.log(formatMarkdownReport(report));
 
 ```bash
 npm run check   # node --check syntax verification
-npm test        # runs full mock server & action.yml smoke test suite
+npm test        # runs full mock server, advisory check & action.yml smoke test suite
 ```
 
 ---
@@ -256,7 +267,7 @@ Test real Streamable HTTP MCP workflows and inspect findings from our historical
 
 | Resource | Link |
 | :--- | :--- |
-| **Live 5-Tab MCP Playground** (`22` tools / `44` presets + 1-click Markdown Audit Report) | [actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground) |
+| **Live 5-Tab MCP Playground (`v2.2.0`)** (`22` tools / `44` presets + 1-click Markdown Audit Report) | [actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground) · [Dogfood Audit (`5,883` tok / `95/100 PASS`)](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground?tool=audit_mcp_token_budget&preset=dogfood) |
 | **Glama MCP Connector** | [glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp](https://glama.ai/mcp/connectors/io.github.yibai2175-ai/actionbridge-mcp) |
 | **52-Server 2026 Compliance Benchmark Report** | [EN](https://yibai2175-ai.github.io/reports/mcp-2026-compliance-benchmark/) · [&#26085;&#26412;&#35486;](https://yibai2175-ai.github.io/jp/reports/mcp-2026-compliance-benchmark/) |
 | **Free Browser Tools (`30/30` EN/JP, `60` localized pages, `135` sitemap routes, `60/60` reciprocal `hreflang`)** | [PRM Generator (#23)](https://yibai2175-ai.github.io/tools/rfc9728-prm-json-generator/) · [JWT/PKCE (#24)](https://yibai2175-ai.github.io/tools/mcp-jwt-aud-pkce-inspector/) · [`stdio`→HTTP (#25)](https://yibai2175-ai.github.io/tools/mcp-stdio-to-streamable-http-migrator/) · [SSE→HTTP (#27)](https://yibai2175-ai.github.io/tools/mcp-sse-to-streamable-http-migrator/) · [Scopes (#28)](https://yibai2175-ai.github.io/tools/mcp-oauth-scope-matrix-designer/) · [DCR/CIMD (#29)](https://yibai2175-ai.github.io/tools/mcp-dcr-cimd-registration-advisor/) · [Readiness Scorecard (#30)](https://yibai2175-ai.github.io/tools/mcp-compliance-readiness-scorecard/) |
